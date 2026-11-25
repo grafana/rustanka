@@ -3,7 +3,6 @@ use std::{
 	cell::{Cell, RefCell},
 	clone::Clone,
 	cmp::Reverse,
-	collections::hash_map::Entry,
 	fmt::{self, Debug},
 	hash::{Hash, Hasher},
 	num::Saturating,
@@ -11,10 +10,10 @@ use std::{
 };
 
 use educe::Educe;
+use hashbrown::hash_map::Entry;
 use jrsonnet_gcmodule::{Acyclic, Cc, Trace, cc_dyn};
 use jrsonnet_interner::IStr;
 use jrsonnet_ir::Span;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 mod oop;
 mod static_shape;
@@ -29,6 +28,7 @@ use crate::{
 	bail,
 	error::{ErrorKind::*, suggest_object_fields},
 	evaluate::operator::evaluate_add_op,
+	gc::{EvalMap, EvalSet},
 	val::{ArrValue, ThunkValue},
 };
 
@@ -410,7 +410,7 @@ struct ObjPayload {
 	assertions_ran: Cell<bool>,
 	running_assertions: Cell<bool>,
 	has_assertions: bool,
-	value_cache: RefCell<FxHashMap<(IStr, CoreIdx), CacheValue>>,
+	value_cache: Option<RefCell<EvalMap<(IStr, CoreIdx), CacheValue>>>,
 }
 
 // == Rustanka custom features ==
@@ -459,11 +459,13 @@ pub fn reset_obj_thread_locals() {
 impl ObjPayload {
 	fn new(cores: LayeredCores, has_assertions: bool) -> Self {
 		Self {
+			// A coreless object cannot resolve fields. In particular, EMPTY_OBJ must
+			// not capture the active evaluation allocator in its bucket storage.
+			value_cache: (!cores.is_empty()).then(RefCell::default),
 			cores,
 			assertions_ran: Cell::new(!has_assertions),
 			running_assertions: Cell::new(false),
 			has_assertions,
-			value_cache: RefCell::default(),
 		}
 	}
 }
@@ -566,7 +568,7 @@ impl ObjectCore for StandaloneSuperCore {
 
 #[derive(Debug, Acyclic)]
 struct OmitFieldsCore {
-	omit: FxHashSet<IStr>,
+	omit: EvalSet<IStr>,
 	prev_layers: usize,
 }
 impl ObjectCore for OmitFieldsCore {
@@ -849,10 +851,12 @@ impl ObjValue {
 	}
 
 	fn get_idx(&self, key: IStr, core: CoreIdx) -> Result<Option<Val>> {
+		let Some(value_cache) = &self.0.value_cache else {
+			return Ok(None);
+		};
 		let cache_key = (key.clone(), core);
 		{
-			let mut cache = self.0.value_cache.borrow_mut();
-			// entry_ref candidate?
+			let mut cache = value_cache.borrow_mut();
 			match cache.entry(cache_key.clone()) {
 				Entry::Occupied(v) => match v.get() {
 					CacheValue::Cached(v) => return v.clone(),
@@ -868,10 +872,9 @@ impl ObjValue {
 			}
 		}
 		let result = self.get_idx_uncached(key, core);
-		{
-			let mut cache = self.0.value_cache.borrow_mut();
-			cache.insert(cache_key, CacheValue::Cached(result.clone()));
-		}
+		value_cache
+			.borrow_mut()
+			.insert(cache_key, CacheValue::Cached(result.clone()));
 		result
 	}
 	fn get_idx_uncached(&self, key: IStr, core: CoreIdx) -> Result<Option<Val>> {
@@ -1128,8 +1131,8 @@ impl FieldVisibilityData {
 }
 
 impl ObjValue {
-	fn fields_visibility(&self) -> FxHashMap<IStr, FieldVisibilityData> {
-		let mut out = FxHashMap::default();
+	fn fields_visibility(&self) -> EvalMap<IStr, FieldVisibilityData> {
+		let mut out = EvalMap::default();
 
 		let mut super_depth = SuperDepth::default();
 		let mut omit_index = Saturating(0);
@@ -1399,7 +1402,7 @@ mod storage_tests {
 	fn expired_weak_keys_keep_their_identity() {
 		let obj = ObjValue::from_cores(LayeredCores::empty(), false);
 		let key = obj.clone().downgrade();
-		let mut keys = FxHashSet::default();
+		let mut keys = EvalSet::default();
 		keys.insert(obj.clone().downgrade());
 		drop(obj);
 		assert!(key.upgrade().is_none());
@@ -1446,6 +1449,54 @@ mod storage_tests {
 	}
 
 	#[test]
+	fn grown_field_and_value_maps_preserve_order_and_trace_cycles() {
+		#[derive(Trace)]
+		struct BackRef(Cc<RefCell<Option<ObjValue>>>);
+		impl Unbound for BackRef {
+			type Bound = Val;
+			fn bind(&self, _: SupThis) -> Result<Val> {
+				Ok(Val::Obj(self.0.borrow().as_ref().unwrap().clone()))
+			}
+		}
+
+		let names: Vec<IStr> = (0..128).rev().map(|i| format!("f{i:03}").into()).collect();
+		let obj = {
+			let state = crate::State::default();
+			let _entered = state.enter();
+			let back = Cc::new(RefCell::new(None));
+			let mut builder = ObjValueBuilder::with_capacity(1);
+			for name in &names {
+				builder
+					.field(name.clone())
+					.bindable(BackRef(back.clone()))
+					.unwrap();
+			}
+			let obj = builder.build();
+			*back.borrow_mut() = Some(obj.clone());
+			obj
+		};
+		#[cfg(feature = "exp-preserve-order")]
+		assert_eq!(obj.fields(true), names);
+		assert!(
+			obj.fields(
+				#[cfg(feature = "exp-preserve-order")]
+				false
+			)
+			.iter()
+			.eq(names.iter().rev())
+		);
+		for name in names {
+			let Some(Val::Obj(value)) = obj.get(name).unwrap() else {
+				panic!("missing field")
+			};
+			assert!(ObjValue::ptr_eq(&obj, &value));
+		}
+		let weak = obj.downgrade();
+		let _ = jrsonnet_gcmodule::collect_thread_cycles();
+		assert!(weak.upgrade().is_none());
+	}
+
+	#[test]
 	fn lazy_field_outlives_evaluation_and_cached_self_is_collectible() {
 		let (field, weak) = {
 			let state = crate::State::default();
@@ -1468,12 +1519,30 @@ mod storage_tests {
 
 	#[cfg(feature = "scoped-arena")]
 	#[test]
+	fn field_buckets_grow_in_the_builders_original_arena() {
+		let (mut builder, probe) = {
+			let state = crate::State::default();
+			let _entered = state.enter();
+			(
+				ObjValueBuilder::with_capacity(1),
+				state.arena_probe().unwrap(),
+			)
+		};
+		assert_eq!(probe.heap_initialized(), Some(true));
+		builder.reserve_fields(128);
+		assert_eq!(probe.heap_initialized(), Some(true));
+		drop(builder);
+		assert_eq!(probe.heap_initialized(), None);
+	}
+
+	#[cfg(feature = "scoped-arena")]
+	#[test]
 	fn weak_object_does_not_pin_arena_heap() {
 		let (obj, probe) = {
 			let state = crate::State::default();
 			let _entered = state.enter();
 			let probe = state.arena_probe().unwrap();
-			let _empty = ObjValue::empty();
+			assert!(ObjValue::empty().get("missing".into()).unwrap().is_none());
 			assert_eq!(probe.heap_initialized(), Some(false));
 			(ObjValue::from_cores(LayeredCores::empty(), false), probe)
 		};

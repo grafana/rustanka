@@ -93,6 +93,44 @@ impl PreparedImportCache {
 	}
 }
 
+#[cfg(feature = "scoped-arena")]
+#[test]
+fn file_cache_uses_its_own_state_before_enter() {
+	let files = Files::default();
+	files.write("library", "42");
+	let outer = State::default();
+	let _guard = outer.enter();
+	let inner = files.state(&PreparedImportCache::default(), &[]);
+	let inner_probe = inner.arena_probe().unwrap();
+	assert_eq!(inner_probe.heap_initialized(), Some(false));
+	inner
+		.import_resolved_str(inner.resolve_from_default(&"library").unwrap())
+		.unwrap();
+	assert_eq!(inner_probe.heap_initialized(), Some(true));
+	assert_eq!(outer.arena_probe().unwrap().heap_initialized(), Some(false));
+	drop(inner);
+	assert_eq!(inner_probe.heap_initialized(), None);
+}
+
+#[cfg(feature = "scoped-arena")]
+#[test]
+fn shared_prepared_code_does_not_keep_the_first_arena_alive() {
+	let files = Files::default();
+	let cache = PreparedImportCache::default();
+	files.write("library", "local f(v) = {value: v}; f(x).value");
+	let probe = {
+		let first = files.state(&cache, &[("x", 1)]);
+		let _guard = first.enter();
+		assert_eq!(first.import("library").unwrap().as_num(), Some(1.0));
+		first.arena_probe().unwrap()
+	};
+	let _ = jrsonnet_gcmodule::collect_thread_cycles();
+	assert_eq!(probe.heap_initialized(), None);
+	let code = cache.cached_library();
+	assert_eq!(files.eval(&cache, &[("x", 2)]).unwrap().as_num(), Some(2.0));
+	assert!(Rc::ptr_eq(&code, &cache.cached_library()));
+}
+
 #[test]
 fn reuses_lowered_code_but_reloads_files_and_binds_fresh_values() {
 	let files = Files::default();

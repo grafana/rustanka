@@ -13,7 +13,6 @@ use jrsonnet_interner::IStr;
 use jrsonnet_ir::{BinaryOpType, TrivialVal};
 pub use jrsonnet_macros::Thunk;
 use jrsonnet_types::ValType;
-use rustc_hash::FxHashMap;
 
 pub use crate::arr::{ArrValue, ArrayLike};
 use crate::{
@@ -21,7 +20,7 @@ use crate::{
 	error::{Error, ErrorKind::*},
 	evaluate::operator::{evaluate_compare_op, evaluate_mod_op},
 	function::FuncVal,
-	gc::WithCapacityExt as _,
+	gc::EvalMap,
 	manifest::{ManifestFormat, ToStringFormat},
 	typed::BoundedUsize,
 };
@@ -261,13 +260,13 @@ where
 	I: Unbound<Bound = T>,
 	T: Trace,
 {
-	cache: Cc<RefCell<FxHashMap<WeakSupThis, T>>>,
+	cache: Cc<RefCell<EvalMap<WeakSupThis, T>>>,
 	value: I,
 }
 impl<I: Unbound<Bound = T>, T: Trace> CachedUnbound<I, T> {
 	pub fn new(value: I) -> Self {
 		Self {
-			cache: Cc::new(RefCell::new(FxHashMap::new())),
+			cache: Cc::new(RefCell::new(EvalMap::default())),
 			value,
 		}
 	}

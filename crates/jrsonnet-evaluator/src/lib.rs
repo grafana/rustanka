@@ -30,7 +30,6 @@ use std::{
 	any::Any,
 	cell::{RefCell, RefMut},
 	clone::Clone,
-	collections::hash_map::Entry,
 	fmt::{self, Debug},
 	marker::PhantomData,
 	rc::Rc,
@@ -41,6 +40,7 @@ pub use dynamic::*;
 pub use error::{Error, ErrorKind::*, Result, ResultExt, StackTraceElement};
 pub use evaluate::ensure_sufficient_stack;
 use function::CallLocation;
+use hashbrown::hash_map::Entry;
 pub use import::*;
 use jrsonnet_gcmodule::{Cc, Trace, cc_dyn};
 pub use jrsonnet_interner::{IBytes, IStr};
@@ -58,14 +58,13 @@ compile_error!("at least one of `ir-parser` or `peg-parser` features must be ena
 pub use error::SyntaxError;
 pub use obj::*;
 pub use rustc_hash;
-use rustc_hash::FxHashMap;
 use stack::check_depth;
 pub use tla::apply_tla;
 pub use val::{Thunk, Val};
 
 pub mod analyze;
 use self::analyze::{LExpr, LocalId, analyze_root};
-use crate::gc::WithCapacityExt as _;
+use crate::gc::EvalMap;
 
 #[allow(clippy::needless_return)]
 pub(crate) fn parse_jsonnet(code: &str, source: Source) -> Result<Expr, SyntaxError> {
@@ -310,13 +309,25 @@ pub struct EvaluationStateInternals {
 	#[trace(skip)]
 	lazy_allocator: Option<rtk_arena_allocator::SharedArenaAlloc>,
 	/// Internal state
-	file_cache: RefCell<FxHashMap<SourcePath, FileData>>,
+	file_cache: RefCell<EvalMap<SourcePath, FileData>>,
 	prepared_import_cache: Option<PreparedImportCache>,
 	/// Context initializer, which will be used for imports and everything
 	/// [`NoopContextInitializer`] is used by default, most likely you want to have `jrsonnet-stdlib`
 	context_initializer: CcContextInitializer,
 	/// Used to resolve file locations/contents
 	import_resolver: Rc<dyn ImportResolver>,
+}
+
+impl EvaluationStateInternals {
+	// State-owned tables may be created before enter(), or while another state is active.
+	fn empty_map<K, V>(
+		#[cfg(feature = "scoped-arena")] allocator: Option<rtk_arena_allocator::SharedArenaAlloc>,
+	) -> EvalMap<K, V> {
+		#[cfg(feature = "scoped-arena")]
+		return EvalMap::new_in(gc::payload::PayloadAlloc(allocator));
+		#[cfg(not(feature = "scoped-arena"))]
+		EvalMap::default()
+	}
 }
 
 /// Maintains stack trace and import resolution
@@ -600,7 +611,7 @@ impl State {
 
 /// Internals
 impl State {
-	fn file_cache(&self) -> RefMut<'_, FxHashMap<SourcePath, FileData>> {
+	fn file_cache(&self) -> RefMut<'_, EvalMap<SourcePath, FileData>> {
 		self.0.file_cache.borrow_mut()
 	}
 
@@ -771,10 +782,16 @@ impl StateBuilder {
 		self.build_inner(true)
 	}
 	fn build_inner(mut self, _evaluation_local: bool) -> State {
+		#[cfg(feature = "scoped-arena")]
+		let lazy_allocator = _evaluation_local.then(rtk_arena_allocator::SharedArenaAlloc::new);
+		let file_cache = EvaluationStateInternals::empty_map(
+			#[cfg(feature = "scoped-arena")]
+			lazy_allocator.clone(),
+		);
 		State(Cc::new(EvaluationStateInternals {
 			#[cfg(feature = "scoped-arena")]
-			lazy_allocator: _evaluation_local.then(rtk_arena_allocator::SharedArenaAlloc::new),
-			file_cache: RefCell::new(FxHashMap::new()),
+			lazy_allocator,
+			file_cache: RefCell::new(file_cache),
 			prepared_import_cache: self.prepared_import_cache.take(),
 			context_initializer: self
 				.context_initializer

@@ -91,11 +91,9 @@ fn destruct_object(
 	ctx: &Context,
 ) {
 	use jrsonnet_interner::IStr;
-	use rustc_hash::FxHashSet;
 
 	use crate::{ObjValueBuilder, bail};
 
-	let captured_fields: FxHashSet<IStr> = fields.iter().map(|f| f.name.clone()).collect();
 	let field_names: Vec<(IStr, bool)> = fields
 		.iter()
 		.map(|f| (f.name.clone(), f.default.is_some()))
@@ -121,6 +119,7 @@ fn destruct_object(
 	});
 
 	if let Some(LDestructRest::Keep(slot)) = rest {
+		let captured_fields: Vec<IStr> = fields.iter().map(|f| f.name.clone()).collect();
 		let full = full.clone();
 		fill.set(
 			*slot,

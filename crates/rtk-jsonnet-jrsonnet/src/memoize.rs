@@ -7,7 +7,7 @@ use std::{
 };
 
 use jrsonnet_evaluator::{
-	IStr, Thunk, Val,
+	Thunk, Val,
 	error::{ErrorKind::RuntimeError, Result},
 	manifest::JsonFormat,
 };
@@ -68,15 +68,17 @@ impl Drop for Computing<'_> {
 fn contains_hidden_field(value: &Val) -> Result<bool> {
 	match value {
 		Val::Obj(object) => {
-			let visible: HashSet<IStr> = object.fields_ex(false).into_iter().collect();
-			let all = object.fields_ex(true);
-			if all.len() != visible.len() {
+			let fields = object.fields_with_visibility();
+			if fields
+				.iter()
+				.any(|(_, visibility)| !visibility.is_visible())
+			{
 				return Ok(true);
 			}
-			for name in all {
+			for (name, _) in fields {
 				let field = object
 					.get(name)?
-					.expect("a field returned by fields_ex exists");
+					.expect("a field returned by fields_with_visibility exists");
 				if contains_hidden_field(&field)? {
 					return Ok(true);
 				}
@@ -235,6 +237,28 @@ mod tests {
 			)
 			.expect_err("hidden fields must not be cached as lossy JSON");
 		assert!(error.to_string().contains("contains hidden field"));
+	}
+
+	#[test]
+	fn nested_hidden_fields_are_rejected_before_forcing_siblings() {
+		let error = evaluator()
+			.evaluate_snippet(
+				"std.native('rtkMemoize')('nested-hidden-before-force', \
+				 { items: [{ z:: 0 } + { a: error 'must not evaluate', z: 1 }] })",
+			)
+			.unwrap_err();
+		assert!(
+			error.to_string().contains("contains hidden field"),
+			"{error}"
+		);
+	}
+
+	#[test]
+	fn explicitly_unhidden_fields_can_be_memoized() {
+		assert_eq!(
+			evaluate("std.native('rtkMemoize')('unhidden-field', { z:: 0 } + { z::: 1 })"),
+			serde_json::json!({ "z": 1 })
+		);
 	}
 
 	#[test]

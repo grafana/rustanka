@@ -72,6 +72,8 @@ pathdiff.workspace = true
 static_assertions.workspace = true
 
 rustc-hash.workspace = true
+hashbrown.workspace = true
+allocator-api2 = "0.2.21"
 
 thiserror.workspace = true
 # Friendly errors

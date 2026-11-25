@@ -25,13 +25,12 @@ use jrsonnet_ir::{
 	ObjComp, ObjMembers, Slice, SliceDesc, Span, Spanned, TrivialVal, UnaryOpType, Visibility,
 	function::FunctionSignature,
 };
-use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::{
 	arr::arridx,
 	error::{format_found, suggest_names},
-	gc::WithCapacityExt as _,
+	gc::{EvalMap, EvalSet},
 	obj::{ObjFieldFlags, ObjShape, ShapeField, ordering::FieldIndex},
 };
 
@@ -904,7 +903,7 @@ struct ClosureFrame {
 	/// Closure may allocate locals
 	defining: Option<DefiningClosure>,
 	/// `LocalId` => capture index
-	captures: FxHashMap<LocalId, CaptureSlot>,
+	captures: EvalMap<LocalId, CaptureSlot>,
 	/// Capture sources in insertion order; consumed by `pop_closure_frame`.
 	capture_sources: Vec<LSlot>,
 }
@@ -914,7 +913,7 @@ pub struct AnalysisStack {
 	local_defs: Vec<LocalDefinition>,
 	/// Shadowing isn't used in jsonnet much, 2 because `SmallVec` allows to store 2 ptr-sized without overhead.
 	/// TODO: Add test for this assumption (sizeof(SmallVec<[usize; 1]>) == sizeof(SmallVec<[usize; 2]>))
-	local_by_name: FxHashMap<IStr, SmallVec<[LocalId; 2]>>,
+	local_by_name: EvalMap<IStr, SmallVec<[LocalId; 2]>>,
 
 	/// Depth of the current locals frame.
 	depth: u32,
@@ -952,7 +951,7 @@ impl AnalysisStack {
 	pub fn new() -> Self {
 		Self {
 			local_defs: Vec::new(),
-			local_by_name: FxHashMap::default(),
+			local_by_name: EvalMap::default(),
 			depth: 0,
 			last_object_depth: u32::MAX,
 			first_object_depth: u32::MAX,
@@ -978,7 +977,7 @@ impl AnalysisStack {
 				first_local: LocalId(0),
 				n_locals: externals,
 			}),
-			captures: FxHashMap::default(),
+			captures: EvalMap::default(),
 			capture_sources: Vec::new(),
 		});
 
@@ -993,7 +992,7 @@ impl AnalysisStack {
 				first_local,
 				n_locals: 0,
 			}),
-			captures: FxHashMap::default(),
+			captures: EvalMap::default(),
 			capture_sources: Vec::new(),
 		});
 		ClosureOnStack {
@@ -1009,7 +1008,7 @@ impl AnalysisStack {
 		fn push_closure_b(stack: &mut AnalysisStack) -> ClosureOnStack {
 			stack.closure_stack.push(ClosureFrame {
 				defining: None,
-				captures: FxHashMap::default(),
+				captures: EvalMap::default(),
 				capture_sources: Vec::new(),
 			});
 			ClosureOnStack {
@@ -1756,7 +1755,7 @@ fn analyze_obj_body(
 }
 
 fn try_lower_static(members: LObjMembers) -> Result<LObjStaticMembers, LObjMembers> {
-	let mut seen: FxHashSet<IStr> = FxHashSet::with_capacity(members.fields.len());
+	let mut seen = EvalSet::with_capacity(members.fields.len());
 	for f in &members.fields {
 		match &f.name {
 			LFieldName::Fixed(name) => {

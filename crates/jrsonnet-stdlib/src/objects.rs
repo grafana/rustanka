@@ -1,8 +1,6 @@
 use jrsonnet_evaluator::{
 	IStr, ObjValue, ObjValueBuilder,
 	function::builtin,
-	gc::WithCapacityExt,
-	rustc_hash::FxHashSet,
 	val::{ArrValue, Val},
 };
 
@@ -158,10 +156,31 @@ pub fn builtin_object_has_all(o: ObjValue, f: IStr) -> bool {
 
 #[builtin]
 pub fn builtin_object_remove_key(obj: ObjValue, key: IStr) -> ObjValue {
-	let mut omit = FxHashSet::with_capacity(1);
-	omit.insert(key);
-
 	let mut out = ObjValueBuilder::new();
-	out.with_super(obj).with_fields_omitted(omit);
+	out.with_super(obj).with_fields_omitted([key]);
 	out.build()
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn remove_key_masks_only_the_named_field() {
+		let mut builder = ObjValueBuilder::new();
+		builder.field("visible").value(Val::Null);
+		builder.field("hidden").hide().value(Val::Null);
+		let original = builder.build();
+
+		for key in ["visible", "hidden", "absent"] {
+			let result = builtin_object_remove_key(original.clone(), key.into());
+			assert_eq!(result.has_field("visible".into()), key != "visible");
+			assert!(!result.has_field("hidden".into()));
+			assert_eq!(
+				result.get("hidden".into()).unwrap().is_some(),
+				key != "hidden"
+			);
+			assert!(!result.has_field_include_hidden(key.into()));
+		}
+	}
 }

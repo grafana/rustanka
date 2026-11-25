@@ -1,10 +1,17 @@
-use std::{any::Any, cell::RefCell, future::Future, rc::Rc};
+use std::{
+	any::Any,
+	cell::{OnceCell, RefCell},
+	future::Future,
+	rc::Rc,
+};
 
 use jrsonnet_gcmodule::Acyclic;
 use jrsonnet_ir::{IStr, Source, SourcePath, visit::Visitor};
-use rustc_hash::FxHashMap;
 
-use crate::{AsPathLike, FileData, ImportResolver, ResolvePathOwned, Result, State};
+use crate::{
+	AsPathLike, EvaluationStateInternals, FileData, ImportResolver, ResolvePathOwned, Result,
+	State, gc::EvalMap,
+};
 
 pub struct Import {
 	path: ResolvePathOwned,
@@ -54,7 +61,7 @@ pub trait AsyncImportResolver {
 
 #[derive(Acyclic, Default)]
 pub struct ResolvedImportResolver {
-	resolved: RefCell<FxHashMap<(SourcePath, ResolvePathOwned), (SourcePath, bool)>>,
+	resolved: OnceCell<RefCell<EvalMap<(SourcePath, ResolvePathOwned), (SourcePath, bool)>>>,
 }
 impl ResolvedImportResolver {
 	pub fn new() -> Self {
@@ -69,6 +76,8 @@ impl ImportResolver for ResolvedImportResolver {
 	fn resolve_from(&self, from: &SourcePath, path: &dyn AsPathLike) -> crate::Result<SourcePath> {
 		Ok(self
 			.resolved
+			.get()
+			.expect("all imports should be resolved at this point")
 			.borrow()
 			.get(&(from.clone(), path.as_path().to_owned()))
 			.expect("all imports should be resolved at this point")
@@ -101,6 +110,12 @@ where
 		.downcast_ref::<ResolvedImportResolver>()
 		.expect("for async imports, import_resolver should be set to ResolvedImportResolver");
 
+	let resolved = resolved.resolved.get_or_init(|| {
+		RefCell::new(EvaluationStateInternals::empty_map(
+			#[cfg(feature = "scoped-arena")]
+			s.0.lazy_allocator.clone(),
+		))
+	});
 	let entry = handler.resolve_from(from, path).await?;
 	let mut queue = vec![Job::LoadFile {
 		path: entry.clone(),
@@ -143,7 +158,7 @@ where
 			}
 			Job::ResolveImport { from, import } => {
 				{
-					let mut resolved_map = resolved.resolved.borrow_mut();
+					let mut resolved_map = resolved.borrow_mut();
 					if let Some((resolved, expression)) =
 						resolved_map.get_mut(&(from.clone(), import.path.clone()))
 					{
@@ -155,7 +170,7 @@ where
 					}
 				}
 				let resolved_path = handler.resolve_from(&from, &import.path).await?;
-				resolved.resolved.borrow_mut().insert(
+				resolved.borrow_mut().insert(
 					(from.clone(), import.path.clone()),
 					(resolved_path.clone(), import.expression),
 				);
