@@ -1,13 +1,12 @@
 //! Schema-driven merge metadata for Kubernetes patches.
 
-use std::{
-	collections::{HashMap, HashSet},
-	sync::LazyLock,
-};
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use super::types::PatchStrategy;
+
+mod bundled;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MergeType {
@@ -164,8 +163,13 @@ impl OpenApiV3 {
 
 impl OpenApiDocument {
 	pub fn schema(&self, api_version: &str, kind: &str) -> Option<OpenApiSchema<'_>> {
-		self.root(api_version, kind)
-			.map(|root| OpenApiSchema::from_root(self, Some(root), MergeType::StrategicMergePatch))
+		self.root(api_version, kind).map(|root| {
+			OpenApiSchema::from_root(
+				SchemaSource::Live(self),
+				Some(root),
+				MergeType::StrategicMergePatch,
+			)
+		})
 	}
 
 	fn root(&self, api_version: &str, kind: &str) -> Option<&SchemaNode> {
@@ -176,31 +180,40 @@ impl OpenApiDocument {
 				.any(|gvk| gvk.group == group && gvk.version == version && gvk.kind == kind)
 		})
 	}
+}
 
-	fn reference(&self, reference: &str) -> Option<&SchemaNode> {
+#[derive(Debug)]
+enum SchemaSource<'a> {
+	Live(&'a OpenApiDocument),
+	Bundled,
+}
+
+impl<'a> SchemaSource<'a> {
+	fn component(&self, name: &str) -> Option<&'a SchemaNode> {
+		match self {
+			Self::Live(document) => document.schemas.get(name),
+			Self::Bundled => bundled::component(name),
+		}
+	}
+
+	fn reference(&self, reference: &str) -> Option<&'a SchemaNode> {
 		let name = reference
 			.strip_prefix("#/components/schemas/")
 			.or_else(|| reference.strip_prefix("#/definitions/"))?;
 		if name.contains('~') {
-			self.schemas
-				.get(name.replace("~1", "/").replace("~0", "~").as_str())
+			self.component(&name.replace("~1", "/").replace("~0", "~"))
 		} else {
-			self.schemas.get(name)
+			self.component(name)
 		}
 	}
 }
-
-static BUNDLED: LazyLock<OpenApiDocument> = LazyLock::new(|| {
-	serde_json::from_str(include_str!("../../schema/builtin.json"))
-		.expect("bundled Kubernetes patch schemas are valid")
-});
 
 pub type BuiltinSchemaLookup = OpenApiSchema<'static>;
 
 /// A resource's root schema and the document that resolves its references.
 #[derive(Debug)]
 pub struct OpenApiSchema<'a> {
-	document: &'a OpenApiDocument,
+	source: SchemaSource<'a>,
 	root: Option<&'a SchemaNode>,
 	merge_type: MergeType,
 }
@@ -211,7 +224,11 @@ impl OpenApiSchema<'static> {
 	}
 
 	pub fn with_merge_type(api_version: &str, kind: &str, merge_type: MergeType) -> Self {
-		Self::from_root(&BUNDLED, BUNDLED.root(api_version, kind), merge_type)
+		Self::from_root(
+			SchemaSource::Bundled,
+			bundled::root(api_version, kind),
+			merge_type,
+		)
 	}
 
 	pub fn for_type(schema_type: &str) -> Self {
@@ -219,18 +236,22 @@ impl OpenApiSchema<'static> {
 	}
 
 	pub fn for_type_with_merge_type(schema_type: &str, merge_type: MergeType) -> Self {
-		Self::from_root(&BUNDLED, BUNDLED.schemas.get(schema_type), merge_type)
+		Self::from_root(
+			SchemaSource::Bundled,
+			bundled::component(schema_type),
+			merge_type,
+		)
 	}
 }
 
 impl<'a> OpenApiSchema<'a> {
 	fn from_root(
-		document: &'a OpenApiDocument,
+		source: SchemaSource<'a>,
 		root: Option<&'a SchemaNode>,
 		merge_type: MergeType,
 	) -> Self {
 		Self {
-			document,
+			source,
 			root,
 			merge_type,
 		}
@@ -268,7 +289,7 @@ impl<'a> OpenApiSchema<'a> {
 			pending.extend(node.all_of.iter().rev());
 			if let Some(reference) = node.reference.as_deref() {
 				if visited.insert(reference) {
-					pending.extend(self.document.reference(reference));
+					pending.extend(self.source.reference(reference));
 				}
 			}
 		}
@@ -415,7 +436,7 @@ mod tests {
 		}))
 		.unwrap();
 		let schema = OpenApiSchema::from_root(
-			&document,
+			SchemaSource::Live(&document),
 			document.schemas.get("A"),
 			MergeType::ServerSideApply,
 		);
@@ -434,7 +455,7 @@ mod tests {
 		#[case] kind: &str,
 		#[case] exists: bool,
 	) {
-		assert_eq!(BUNDLED.schema(version, kind).is_some(), exists);
+		assert_eq!(bundled::root(version, kind).is_some(), exists);
 	}
 
 	#[rstest]
