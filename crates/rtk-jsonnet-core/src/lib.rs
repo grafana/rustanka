@@ -49,11 +49,8 @@ pub trait Evaluator: Sized {
 
 	/// Configure this evaluator for the environment it is about to evaluate.
 	///
-	/// An environment may ask to be evaluated by a different Jsonnet
-	/// implementation. Rather than hand over to one, rtk evaluates the
-	/// environment itself and imitates the output the requested implementation
-	/// would have produced — which is this implementation's job to arrange, since
-	/// only it knows how its own output differs.
+	/// The engine selects the backend before calling this method. An embedded
+	/// evaluator can use the environment's preference to adjust its formatting.
 	///
 	/// Anything [`Evaluator::with_rc`] configures wins, so a project's settings
 	/// override an environment's preference. The environment is taken as its

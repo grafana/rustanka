@@ -162,7 +162,13 @@ fn run_rtk_export(
 				.map(|path| env_path.join(path).to_string_lossy().to_string()),
 		);
 	}
-	argv.extend(extra_args.iter().cloned());
+	// The fixture generator substitutes the path to its jrsonnet binary.
+	// Here the default shortcut handles the same request without one.
+	argv.extend(
+		extra_args
+			.iter()
+			.map(|arg| arg.replace("{{jrsonnet}}", "jrsonnet")),
+	);
 
 	let cli = GoldenCli::try_parse_from(&argv)
 		.unwrap_or_else(|e| panic!("failed to parse argv {:?}: {}", argv, e));

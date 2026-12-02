@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::rc::Rc as StdRc;
 use std::sync::{Arc, RwLock, Weak};
 
+use rtk_jsonnet_binary::Evaluator as BinaryEvaluator;
 use rtk_jsonnet_core::{
 	Context as _, Evaluator as _, FlagsExt, Function, Hidden, Implementation, RawValue, Value as _,
 };
@@ -18,7 +19,9 @@ use rtk_jsonnet_reference::{
 	Value as ReferenceValue,
 };
 use rtk_spec::DeepMerge;
-use rtk_spec::canonical::{EnvironmentSpec, JsonnetImplementation, Rc};
+use rtk_spec::canonical::{
+	EnvironmentSpec, JsonentImplementationOrConfig, JsonnetImplementation, Rc,
+};
 use rustc_hash::FxHashMap;
 use thiserror::Error;
 
@@ -34,6 +37,15 @@ pub enum Error {
 
 	#[error(transparent)]
 	Reference(#[from] rtk_jsonnet_reference::Error),
+
+	#[error(transparent)]
+	Binary(#[from] rtk_jsonnet_binary::Error),
+
+	#[error("native functions cannot be installed on an external Jsonnet binary")]
+	NativeOnBinary,
+
+	#[error("a jrsonnet context is unavailable for an external Jsonnet binary")]
+	JrsonnetContextOnBinary,
 
 	#[error(
 		"a jrsonnet-only native function cannot be installed on the reference Jsonnet evaluator"
@@ -173,40 +185,23 @@ impl JrsonnetContext {
 	}
 }
 
-#[derive(Clone)]
-pub struct ReferenceContext(ReferenceEvaluator);
-
-impl fmt::Debug for ReferenceContext {
-	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-		formatter.write_str("ReferenceContext")
-	}
-}
+/// Manifested JSON from libjsonnet or an external binary needs no live evaluator.
+#[derive(Clone, Debug)]
+pub struct ReferenceContext;
 
 macro_rules! call_implementation_evaluator_method {
     ($self:ident, $method:ident, $($argument:expr),* $(,)?) => {
-        match &mut $self.evaluator {
-            Some(ImplementationEvaluator::Jrsonnet(jrsonnet)) => { jrsonnet.$method($($argument),*)?; }
-            Some(ImplementationEvaluator::Reference(reference)) => { reference.$method($($argument),*)?; }
-            None => {
-                let implementation = $self.selected_implementation();
-                match $self.populate_evaluator(implementation)? {
-                    ImplementationEvaluator::Jrsonnet(jrsonnet) => { jrsonnet.$method($($argument),*)?; }
-                    ImplementationEvaluator::Reference(reference) => { reference.$method($($argument),*)?; }
-                }
-            },
-        }
-    };
-    (@no_insert: $self:ident, $method:ident, $($argument:expr),* $(,)?) => {
-        match &mut $self.evaluator {
-            Some(ImplementationEvaluator::Jrsonnet(jrsonnet)) => { jrsonnet.$method($($argument),*)?; }
-            Some(ImplementationEvaluator::Reference(reference)) => { reference.$method($($argument),*)?; }
-            None => panic!("attempt to use evaluator before population"),
+        match $self.implementation_evaluator()? {
+            ImplementationEvaluator::Jrsonnet(jrsonnet) => { jrsonnet.$method($($argument),*)?; }
+            ImplementationEvaluator::Reference(reference) => { reference.$method($($argument),*)?; }
+            ImplementationEvaluator::Binary(binary) => { binary.$method($($argument),*); }
         }
     };
     (@with: $evaluator:ident, $method:ident, $($argument:expr),* $(,)?) => {
         match $evaluator {
             ImplementationEvaluator::Jrsonnet(jrsonnet) => { jrsonnet.$method($($argument),*)?; }
             ImplementationEvaluator::Reference(reference) => { reference.$method($($argument),*)?; }
+            ImplementationEvaluator::Binary(_) => {}
         }
     };
 }
@@ -219,21 +214,19 @@ impl Evaluator {
 	pub fn jrsonnet_context(mut self) -> Result<JrsonnetContext, Error> {
 		let options = self.options.clone();
 		options.apply(&mut self)?;
-		if self.evaluator.is_none() {
-			let implementation = self.selected_implementation();
-			self.populate_evaluator(implementation)?;
-		}
+		self.implementation_evaluator()?;
 		match self.evaluator.expect("evaluator was populated") {
 			ImplementationEvaluator::Jrsonnet(evaluator) => Ok(JrsonnetContext(evaluator)),
 			ImplementationEvaluator::Reference(_) => Err(Error::JrsonnetContextOnReference),
+			ImplementationEvaluator::Binary(_) => Err(Error::JrsonnetContextOnBinary),
 		}
 	}
 
 	pub fn with_rc(&mut self, rc: Rc) -> Result<&mut Self, Error> {
 		self.options.rc.spec.merge_from(rc.spec);
-		let implementation = self.selected_implementation();
-		self.populate_evaluator(implementation)?;
-		call_implementation_evaluator_method!(@no_insert: self, with_rc, self.options.rc.clone());
+		let rc = self.options.rc.clone();
+		let evaluator = self.populate_evaluator()?;
+		call_implementation_evaluator_method!(@with: evaluator, with_rc, rc);
 		Ok(self)
 	}
 
@@ -251,15 +244,13 @@ impl Evaluator {
 	where
 		F: 'static + Function<JrsonnetEvaluator>,
 	{
-		if self.evaluator.is_none() {
-			self.populate_evaluator(self.selected_implementation())?;
-		}
-		match self.evaluator.as_mut().expect("evaluator was populated") {
+		match self.implementation_evaluator()? {
 			ImplementationEvaluator::Jrsonnet(evaluator) => {
 				evaluator.with_native_function(key, function)?;
 				Ok(self)
 			}
 			ImplementationEvaluator::Reference(_) => Err(Error::JrsonnetNativeOnReference),
+			ImplementationEvaluator::Binary(_) => Err(Error::NativeOnBinary),
 		}
 	}
 
@@ -282,10 +273,7 @@ impl Evaluator {
 	where
 		P: AsRef<Path> + fmt::Debug,
 	{
-		if self.evaluator.is_none() {
-			let implementation = self.selected_implementation();
-			self.populate_evaluator(implementation)?;
-		}
+		self.implementation_evaluator()?;
 		match self.evaluator.take().expect("evaluator was populated") {
 			ImplementationEvaluator::Jrsonnet(evaluator) => evaluator
 				.evaluate_file(path)
@@ -294,11 +282,15 @@ impl Evaluator {
 				.map_err(|error| JrsonnetError::Evaluator(error).into()),
 			ImplementationEvaluator::Reference(evaluator) => evaluator
 				.evaluate_file(path)
-				.map(|(context, value)| Evaluation::Reference {
-					context: ReferenceContext(context),
+				.map(|(_, value)| Evaluation::Reference {
+					context: ReferenceContext,
 					value,
 				})
 				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			ImplementationEvaluator::Binary(evaluator) => evaluator
+				.evaluate_file(path.as_ref())
+				.map(|value| Evaluation::Binary(ReferenceValue(value)))
+				.map_err(Error::from),
 		}
 	}
 
@@ -306,10 +298,7 @@ impl Evaluator {
 	where
 		S: AsRef<str> + fmt::Debug,
 	{
-		if self.evaluator.is_none() {
-			let implementation = self.selected_implementation();
-			self.populate_evaluator(implementation)?;
-		}
+		self.implementation_evaluator()?;
 		match self.evaluator.take().expect("evaluator was populated") {
 			ImplementationEvaluator::Jrsonnet(evaluator) => evaluator
 				.evaluate_snippet(snippet)
@@ -318,38 +307,67 @@ impl Evaluator {
 				.map_err(|error| JrsonnetError::Evaluator(error).into()),
 			ImplementationEvaluator::Reference(evaluator) => evaluator
 				.evaluate_snippet(snippet)
-				.map(|(context, value)| Evaluation::Reference {
-					context: ReferenceContext(context),
+				.map(|(_, value)| Evaluation::Reference {
+					context: ReferenceContext,
 					value,
 				})
 				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			ImplementationEvaluator::Binary(evaluator) => evaluator
+				.evaluate_snippet(snippet.as_ref())
+				.map(|value| Evaluation::Binary(ReferenceValue(value)))
+				.map_err(Error::from),
 		}
 	}
 
-	fn selected_implementation(&self) -> JsonnetImplementation {
+	fn selected_implementation(&self) -> Option<&JsonentImplementationOrConfig> {
 		if let Some(implementation) = &self.options.rc.spec.jsonnet_implementation {
-			return implementation.implementation().clone();
+			return Some(implementation);
 		}
-		// An environment's binary/jrsonnet preference still uses the existing
-		// output emulation, but a C++ preference can now select the real backend.
-		if let Some(implementation) = self
-			.environment
+		self.environment
 			.as_ref()
 			.and_then(|spec| spec.export_jsonnet_implementation.as_ref())
-			.map(rtk_spec::canonical::JsonentImplementationOrConfig::implementation)
-			.filter(|implementation| matches!(implementation, JsonnetImplementation::Reference))
-		{
-			return implementation.clone();
-		}
-		JsonnetImplementation::default()
+			.filter(|configured| configured.implementation() != &JsonnetImplementation::GoJsonnet)
 	}
-}
 
-impl Evaluator {
-	fn populate_evaluator(
-		&mut self,
-		implementation: JsonnetImplementation,
-	) -> Result<&mut ImplementationEvaluator, Error> {
+	fn implementation_evaluator(&mut self) -> Result<&mut ImplementationEvaluator, Error> {
+		if let Some(ref mut evaluator) = self.evaluator {
+			return Ok(evaluator);
+		}
+		self.populate_evaluator()
+	}
+
+	fn populate_evaluator(&mut self) -> Result<&mut ImplementationEvaluator, Error> {
+		let configured = self.selected_implementation();
+		let requested = configured
+			.map(JsonentImplementationOrConfig::implementation)
+			.cloned()
+			.unwrap_or_default();
+		let emulate_binary = matches!(requested, JsonnetImplementation::Binary(_))
+			&& requested.emulates_jrsonnet()
+			&& self
+				.options
+				.rc
+				.spec
+				.zealously_use_native_implementation
+				.unwrap_or(true);
+		let implementation = match requested {
+			JsonnetImplementation::Binary(_) if emulate_binary => JsonnetImplementation::Jrsonnet,
+			JsonnetImplementation::Binary(executable) => {
+				let mut evaluator =
+					BinaryEvaluator::new(executable, self.options.rc.spec.max_stack_depth);
+				if let Some(JsonentImplementationOrConfig::JsonnetImplementationConfig(config)) =
+					configured
+				{
+					for (flag, value) in &config.flags.0 {
+						evaluator.with_flag(flag, value);
+					}
+				}
+				return Ok(self
+					.evaluator
+					.insert(ImplementationEvaluator::Binary(evaluator)));
+			}
+			implementation => implementation,
+		};
 		// Creating an evaluator only reads the shared implementation; only the
 		// first one has to initialize it. Taking the write lock unconditionally
 		// would serialize every environment's evaluator construction — the whole
@@ -373,11 +391,7 @@ impl Evaluator {
 			created = implementations.create_evaluator(&implementation);
 		}
 
-		// Unsupported implementations retain the existing jrsonnet fallback.
-		let Some(created) = created else {
-			// Not an implementation rtk has of its own, as the warning said.
-			return self.populate_evaluator(JsonnetImplementation::Jrsonnet);
-		};
+		let created = created.expect("implementation was initialized");
 		let evaluator = self.evaluator.insert(created);
 
 		// tk drops Tanka's native functions for an environment evaluated by a
@@ -401,6 +415,9 @@ impl Evaluator {
 				ImplementationEvaluator::Reference(reference) => {
 					reference.with_rtk_memoize()?;
 				}
+				ImplementationEvaluator::Binary(_) => {
+					unreachable!("external binary was created above")
+				}
 			}
 			call_implementation_evaluator_method!(@with: evaluator, with_plugin, rtk_jsonnet_native_functions::Plugin::new());
 			call_implementation_evaluator_method!(@with: evaluator, with_plugin, rtk_jsonnet_regex::Plugin::new());
@@ -422,6 +439,7 @@ impl Evaluator {
 enum ImplementationEvaluator {
 	Jrsonnet(JrsonnetEvaluator),
 	Reference(ReferenceEvaluator),
+	Binary(BinaryEvaluator),
 }
 
 impl fmt::Debug for ImplementationEvaluator {
@@ -429,6 +447,7 @@ impl fmt::Debug for ImplementationEvaluator {
 		match self {
 			Self::Jrsonnet(value) => value.fmt(formatter),
 			Self::Reference(_) => formatter.write_str("ReferenceEvaluator"),
+			Self::Binary(value) => value.fmt(formatter),
 		}
 	}
 }
@@ -440,6 +459,7 @@ pub enum Evaluation {
 		context: ReferenceContext,
 		value: ReferenceValue,
 	},
+	Binary(ReferenceValue),
 }
 
 impl Evaluation {
@@ -455,6 +475,10 @@ impl Evaluation {
 			Evaluation::Reference { context, value } => {
 				EvaluationValue::Reference { context, value }
 			}
+			Evaluation::Binary(value) => EvaluationValue::Reference {
+				context: ReferenceContext,
+				value,
+			},
 		}
 	}
 }
@@ -466,7 +490,9 @@ impl serde::Serialize for Evaluation {
 	{
 		match self {
 			Evaluation::Jrsonnet(evaluation) => evaluation.serialize(serializer),
-			Evaluation::Reference { value, .. } => value.serialize(serializer),
+			Evaluation::Reference { value, .. } | Evaluation::Binary(value) => {
+				value.serialize(serializer)
+			}
 		}
 	}
 }
@@ -783,8 +809,8 @@ impl EvaluationValue {
 			EvaluationValue::Jrsonnet { evaluation, value } => evaluation
 				.with_context(|context| T::deserialize(context.create_deserializer(value)))
 				.map_err(Error::from),
-			EvaluationValue::Reference { context, value } => {
-				T::deserialize(context.0.create_deserializer(value))
+			EvaluationValue::Reference { value, .. } => {
+				T::deserialize(rtk_jsonnet_reference::ValueDeserializer(value))
 					.map_err(|error| rtk_jsonnet_reference::Error::from(error).into())
 			}
 		}
@@ -1185,9 +1211,8 @@ impl Implementations {
 				tracing::warn!("the `go-jsonnet` implementation is not implemented");
 				self.fall_back(implementation)
 			}
-			JsonnetImplementation::Binary(ref binary) => {
-				tracing::warn!(binary = ?binary, "the `binary:*` implementation is not implemented");
-				self.fall_back(implementation)
+			JsonnetImplementation::Binary(_) => {
+				unreachable!("external binaries need no shared implementation")
 			}
 		}
 	}
@@ -1213,8 +1238,8 @@ pub struct Options {
 	/// How deep evaluation may recurse before it is called a runaway.
 	///
 	/// Overrides whatever the project's configuration asks for, being the more
-	/// direct request of the two. Left unset, the configured depth applies, and
-	/// failing that a default matching tk's.
+	/// direct request of the two. Without either setting, the selected backend
+	/// uses its own default.
 	pub max_stack: Option<usize>,
 }
 
@@ -1631,10 +1656,8 @@ mod tests {
 	fn an_environment_can_ask_to_be_formatted_like_the_jrsonnet_binary() {
 		let engine = Engine::new(Options::default());
 
-		// rtk cannot hand an environment over to the implementation it asks for,
-		// so it imitates it instead: the same output, from this evaluator. That
-		// includes dropping Tanka's native functions, which the implementation
-		// being imitated does not have — environments are written to notice.
+		// The default shortcut imitates the requested binary, including the
+		// absence of Tanka's native functions.
 		assert_eq!(
 			formatting_of(
 				&engine,
@@ -1917,7 +1940,7 @@ mod tests {
 		let mut options = Options::default();
 		options.rc.spec.jsonnet_implementation = Some(
 			rtk_spec::canonical::JsonentImplementationOrConfig::JsonnetImplementation(
-				JsonnetImplementation::Binary("/usr/local/bin/jsonnet".into()),
+				JsonnetImplementation::GoJsonnet,
 			),
 		);
 		let engine = Engine::new(options);
@@ -1932,15 +1955,11 @@ mod tests {
 		let implementations = engine.0.implementations.read().unwrap();
 		assert_eq!(
 			implementations.fallbacks,
-			[JsonnetImplementation::Binary(
-				"/usr/local/bin/jsonnet".into()
-			)]
+			[JsonnetImplementation::GoJsonnet]
 		);
 		assert!(
 			implementations
-				.create_evaluator(&JsonnetImplementation::Binary(
-					"/usr/local/bin/jsonnet".into()
-				))
+				.create_evaluator(&JsonnetImplementation::GoJsonnet)
 				.is_some(),
 			"a known fallback is created under the read lock"
 		);

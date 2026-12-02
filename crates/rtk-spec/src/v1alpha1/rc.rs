@@ -27,6 +27,10 @@ pub struct RcSpec {
 	#[serde(default)]
 	#[serde(skip_serializing_if = "crate::v1alpha1::common::bool_is_false")]
 	pub disable_native_functions: bool,
+	/// Substitute the embedded evaluator for binary paths ending in `jrsonnet`.
+	/// The engine treats an omitted setting as true.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub zealously_use_native_implementation: Option<bool>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub expect_versions: Option<Versions>,
 	#[serde(skip_serializing_if = "Option::is_none")]
@@ -42,6 +46,8 @@ impl DeepMerge for RcSpec {
 		}
 
 		self.disable_native_functions |= other.disable_native_functions;
+		self.zealously_use_native_implementation
+			.merge_from(other.zealously_use_native_implementation);
 
 		self.expect_versions.merge_from(other.expect_versions);
 
