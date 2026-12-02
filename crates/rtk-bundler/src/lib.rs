@@ -15,7 +15,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use walkdir::WalkDir;
 
-use spec::JsonnetFile;
+use spec::{Dependency, JsonnetFile};
 use vendor::Vendor;
 
 const MANIFEST: &str = "jsonnetfile.json";
@@ -61,15 +61,10 @@ impl Bundler {
 
 	pub fn install(&self, uris: &[String], single: bool, legacy_name: &str) -> Result<()> {
 		let original = self.load(MANIFEST)?;
-		let old_lock = match self.load(LOCKFILE) {
-			Ok(file) => file,
-			Err(err) if missing(&err) => JsonnetFile::empty(),
-			Err(err) => return Err(err),
-		};
-		let mut manifest = JsonnetFile {
-			dependencies: original.dependencies.clone(),
-			legacy_imports: original.legacy_imports,
-		};
+		let old_lock = JsonnetFile::read_optional(&self.workdir.join(LOCKFILE), &self.workdir)
+			.with_context(|| format!("failed to load {LOCKFILE}"))?
+			.unwrap_or_else(JsonnetFile::empty);
+		let mut manifest = original.clone();
 		let mut locks = old_lock.dependencies.clone();
 		ensure!(
 			uris.len() <= 1 || legacy_name.is_empty(),
@@ -77,7 +72,7 @@ impl Bundler {
 		);
 
 		for uri in uris {
-			let mut dep = spec::Dependency::parse(&self.workdir, uri)?;
+			let mut dep = Dependency::parse(&self.workdir, uri)?;
 			let key = dep.key(&self.workdir)?;
 			if manifest
 				.dependencies
@@ -114,7 +109,7 @@ impl Bundler {
 			locks.clear();
 		} else {
 			for uri in uris {
-				let dep = spec::Dependency::parse(&self.workdir, uri)?;
+				let dep = Dependency::parse(&self.workdir, uri)?;
 				locks.shift_remove(&dep.key(&self.workdir)?);
 			}
 		}
@@ -128,7 +123,7 @@ impl Bundler {
 		let lock = self.load(LOCKFILE).context(
 			"The locks are required to compute the new import names. Make sure to run `rtk bundler install` first.",
 		)?;
-		let vendor = fs::metadata(&self.vendor_dir)?;
+		let vendor_metadata = fs::metadata(&self.vendor_dir)?;
 		let imports: std::collections::HashMap<_, _> = lock
 			.dependencies
 			.iter()
@@ -142,7 +137,18 @@ impl Bundler {
 		let mut entries = WalkDir::new(&self.workdir).sort_by_file_name().into_iter();
 		while let Some(entry) = entries.next() {
 			let entry = entry?;
-			if same_file(entry.path(), &entry.metadata()?, &self.vendor_dir, &vendor) {
+			#[cfg(unix)]
+			let is_vendor = {
+				use std::os::unix::fs::MetadataExt;
+				let metadata = entry.metadata()?;
+				metadata.dev() == vendor_metadata.dev() && metadata.ino() == vendor_metadata.ino()
+			};
+			#[cfg(not(unix))]
+			let is_vendor = {
+				let _ = (&vendor_metadata, entry.metadata()?);
+				entry.path() == self.vendor_dir
+			};
+			if is_vendor {
 				entries.skip_current_dir();
 				continue;
 			}
@@ -217,22 +223,6 @@ fn rewrite_imports(raw: &[u8], imports: &std::collections::HashMap<&str, &String
 	out
 }
 
-#[cfg(unix)]
-fn same_file(_: &Path, entry: &fs::Metadata, _: &Path, vendor: &fs::Metadata) -> bool {
-	use std::os::unix::fs::MetadataExt;
-	entry.dev() == vendor.dev() && entry.ino() == vendor.ino()
-}
-
-#[cfg(not(unix))]
-fn same_file(path: &Path, _: &fs::Metadata, vendor: &Path, _: &fs::Metadata) -> bool {
-	path == vendor
-}
-
-fn missing(err: &anyhow::Error) -> bool {
-	err.downcast_ref::<io::Error>()
-		.is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
-}
-
 fn join(base: &Path, path: &Path) -> PathBuf {
 	// filepath.Join retains the first path's root even if the second starts with '/'.
 	let relative = path
@@ -259,21 +249,5 @@ fn clean(path: &Path) -> PathBuf {
 		PathBuf::from(".")
 	} else {
 		clean
-	}
-}
-
-fn symlink_dir(target: &Path, link: &Path) -> io::Result<()> {
-	#[cfg(unix)]
-	return std::os::unix::fs::symlink(target, link);
-	#[cfg(windows)]
-	return std::os::windows::fs::symlink_dir(target, link);
-}
-
-fn remove(path: &Path) -> io::Result<()> {
-	match fs::symlink_metadata(path) {
-		Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
-		Ok(_) => fs::remove_file(path),
-		Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-		Err(err) => Err(err),
 	}
 }

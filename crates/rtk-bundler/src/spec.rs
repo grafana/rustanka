@@ -16,7 +16,7 @@ use crate::{clean, join};
 
 pub(crate) type Dependencies = IndexMap<String, Dependency>;
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct JsonnetFile {
 	pub(crate) dependencies: Dependencies,
 	pub(crate) legacy_imports: bool,
@@ -68,6 +68,20 @@ impl JsonnetFile {
 
 	pub(crate) fn read(path: &Path, workdir: &Path) -> Result<Self> {
 		Self::decode(&fs::read(path)?, workdir)
+	}
+
+	pub(crate) fn read_optional(path: &Path, workdir: &Path) -> Result<Option<Self>> {
+		match Self::read(path, workdir) {
+			Ok(file) => Ok(Some(file)),
+			Err(err)
+				if err
+					.downcast_ref::<io::Error>()
+					.is_some_and(|err| err.kind() == io::ErrorKind::NotFound) =>
+			{
+				Ok(None)
+			}
+			Err(err) => Err(err),
+		}
 	}
 
 	fn decode(bytes: &[u8], workdir: &Path) -> Result<Self> {

@@ -52,37 +52,37 @@ enum Command {
 	Rewrite,
 }
 
-pub fn run(args: BundlerArgs) -> Result<()> {
-	if args.version {
-		println!("v0.6.0");
-		return Ok(());
-	}
-	if args.help_man {
-		clap_mangen::Man::new(BundlerArgs::help_command())
-			.title("rtk bundler")
-			.render(&mut std::io::stdout().lock())?;
-		return Ok(());
-	}
-	let Some(command) = args.command else {
-		BundlerArgs::help_command().print_help()?;
-		println!();
-		return Ok(());
-	};
-
-	let bundler = Bundler::new(std::env::current_dir()?, &args.jsonnetpkg_home, args.quiet);
-	match command {
-		Command::Init => bundler.init(),
-		Command::Install {
-			uris,
-			single,
-			legacy_name,
-		} => bundler.install(&uris, single, legacy_name.as_deref().unwrap_or_default()),
-		Command::Update { uris } => bundler.update(&uris),
-		Command::Rewrite => bundler.rewrite(),
-	}
-}
-
 impl BundlerArgs {
+	pub fn run(self) -> Result<()> {
+		if self.version {
+			println!("v0.6.0");
+			return Ok(());
+		}
+		if self.help_man {
+			clap_mangen::Man::new(Self::help_command())
+				.title("rtk bundler")
+				.render(&mut std::io::stdout().lock())?;
+			return Ok(());
+		}
+		let Some(command) = self.command else {
+			Self::help_command().print_help()?;
+			println!();
+			return Ok(());
+		};
+
+		let bundler = Bundler::new(std::env::current_dir()?, &self.jsonnetpkg_home, self.quiet);
+		match command {
+			Command::Init => bundler.init(),
+			Command::Install {
+				uris,
+				single,
+				legacy_name,
+			} => bundler.install(&uris, single, legacy_name.as_deref().unwrap_or_default()),
+			Command::Update { uris } => bundler.update(&uris),
+			Command::Rewrite => bundler.rewrite(),
+		}
+	}
+
 	fn help_command() -> clap::Command {
 		Self::augment_args(
 			clap::Command::new("bundler")

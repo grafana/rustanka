@@ -5,7 +5,7 @@ use std::{
 	collections::HashSet,
 	fs::{self, File},
 	io::{self, BufRead, BufReader},
-	path::{Path, PathBuf},
+	path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,14 +13,20 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use sha2::{Digest as _, Sha256};
 use walkdir::WalkDir;
 
+#[cfg(unix)]
+use std::os::unix::fs::symlink as symlink_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir;
+
 use crate::{
-	Bundler, MANIFEST, git, join, missing, remove,
+	Bundler, MANIFEST, join,
 	spec::{Dependencies, Dependency, JsonnetFile, Source},
-	symlink_dir,
 };
 
 pub(crate) struct Vendor<'a> {
-	bundler: &'a Bundler,
+	dir: &'a Path,
+	workdir: &'a Path,
+	quiet: bool,
 	// A sibling temp directory keeps downloads on the same filesystem and outside
 	// the tree that a completed install prunes.
 	staging: tempfile::TempDir,
@@ -29,6 +35,7 @@ pub(crate) struct Vendor<'a> {
 struct Resolution<'a> {
 	vendor: &'a Vendor<'a>,
 	locks: Dependencies,
+	installed: Dependencies,
 	expanded: HashSet<String>,
 }
 
@@ -58,7 +65,12 @@ impl<'a> Vendor<'a> {
 		let staging = tempfile::Builder::new()
 			.prefix(".rtk-bundler-")
 			.tempdir_in(parent)?;
-		Ok(Self { bundler, staging })
+		Ok(Self {
+			dir: &bundler.vendor_dir,
+			workdir: &bundler.workdir,
+			quiet: bundler.quiet,
+			staging,
+		})
 	}
 
 	pub(crate) fn install(
@@ -69,14 +81,11 @@ impl<'a> Vendor<'a> {
 		let mut resolution = Resolution {
 			vendor: self,
 			locks,
+			installed: Dependencies::new(),
 			expanded: HashSet::new(),
 		};
-		let mut dependencies = Dependencies::new();
-		resolution.ensure(
-			&manifest.dependencies,
-			&self.bundler.workdir,
-			&mut dependencies,
-		)?;
+		resolution.ensure(&manifest.dependencies, self.workdir)?;
+		let mut dependencies = resolution.installed;
 		for (key, dep) in &mut dependencies {
 			dep.clean_legacy_name(key);
 		}
@@ -90,14 +99,10 @@ impl<'a> Vendor<'a> {
 		})
 	}
 
-	fn dir(&self) -> &Path {
-		&self.bundler.vendor_dir
-	}
-
 	fn matches_lock(&self, key: &str, lock: &Dependency) -> bool {
-		let dest = self.dir().join(key);
+		let dest = self.dir.join(key);
 		match lock.source {
-			Source::Git(_) => !lock.sum.is_empty() && hash_dir(&dest) == lock.sum,
+			Source::Git(_) => !lock.sum.is_empty() && Self::checksum(&dest) == lock.sum,
 			Source::Local { .. } => dest.exists(),
 		}
 	}
@@ -109,13 +114,9 @@ impl<'a> Vendor<'a> {
 		parent: &Path,
 		expected_sum: &str,
 	) -> Result<Dependency> {
-		let dest = self.dir().join(key);
+		let dest = self.dir.join(key);
 		// Never traverse an existing symlink to replace a package elsewhere.
-		for dir in dest
-			.ancestors()
-			.skip(1)
-			.take_while(|dir| *dir != self.dir())
-		{
+		for dir in dest.ancestors().skip(1).take_while(|dir| *dir != self.dir) {
 			ensure!(
 				!dir.is_symlink(),
 				"package parent is a symlink: {}",
@@ -126,9 +127,8 @@ impl<'a> Vendor<'a> {
 		match &dep.source {
 			Source::Git(source) => {
 				let download = tempfile::tempdir_in(self.staging.path())?;
-				let (version, dir) =
-					git::download(source, &dep.version, download.path(), self.bundler.quiet)?;
-				let sum = hash_dir(&dir);
+				let (version, dir) = source.download(&dep.version, download.path(), self.quiet)?;
+				let sum = Self::checksum(&dir);
 				ensure!(
 					expected_sum.is_empty() || sum == expected_sum,
 					"checksum mismatch for {key}. Expected {expected_sum} but got {sum}"
@@ -136,7 +136,7 @@ impl<'a> Vendor<'a> {
 				dep.version = version;
 				dep.sum = sum;
 				fs::create_dir_all(dest.parent().expect("package has a vendor parent"))?;
-				remove(&dest)?;
+				Self::remove_package(&dest)?;
 				fs::rename(dir, dest)?;
 			}
 			Source::Local { directory } => {
@@ -144,8 +144,8 @@ impl<'a> Vendor<'a> {
 				let target = join(parent, directory);
 				fs::metadata(&target).context("symlink destination path does not exist")?;
 				let link =
-					pathdiff::diff_paths(&target, self.dir()).unwrap_or_else(|| target.clone());
-				remove(&dest)?;
+					pathdiff::diff_paths(&target, self.dir).unwrap_or_else(|| target.clone());
+				Self::remove_package(&dest)?;
 				symlink_dir(&link, &dest)
 					.context("failed to create symlink for local dependency")?;
 				dep.version.clear();
@@ -157,17 +157,55 @@ impl<'a> Vendor<'a> {
 		Ok(dep)
 	}
 
+	fn remove_package(path: &Path) -> io::Result<()> {
+		match fs::symlink_metadata(path) {
+			Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+			Ok(_) => fs::remove_file(path),
+			Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+			Err(err) => Err(err),
+		}
+	}
+
+	fn checksum(dir: &Path) -> String {
+		let mut hash = Sha256::new();
+		// jb hashes concatenated file contents in depth-first lexical path order.
+		// Its walk stops at the first unreadable entry, including a dangling symlink.
+		'entries: for entry in WalkDir::new(dir).sort_by_file_name() {
+			let Ok(entry) = entry else { break };
+			if entry.file_type().is_dir() {
+				continue;
+			}
+			if !entry.path().is_file() {
+				break;
+			}
+			let Ok(file) = File::open(entry.path()) else {
+				break;
+			};
+			let mut reader = BufReader::new(file);
+			loop {
+				let Ok(data) = reader.fill_buf() else {
+					break 'entries;
+				};
+				if data.is_empty() {
+					break;
+				}
+				hash.update(data);
+				let size = data.len();
+				reader.consume(size);
+			}
+		}
+		STANDARD.encode(hash.finalize())
+	}
+
 	fn clean(&self, deps: &Dependencies) -> Result<()> {
-		let mut entries = WalkDir::new(self.dir())
+		let mut entries = WalkDir::new(self.dir)
 			.min_depth(1)
 			.sort_by_file_name()
 			.into_iter();
 		while let Some(entry) = entries.next() {
 			let entry = entry?;
 			let path = entry.path();
-			let relative = path
-				.strip_prefix(self.dir())
-				.expect("entry is under vendor");
+			let relative = path.strip_prefix(self.dir).expect("entry is under vendor");
 			let key = relative.to_string_lossy();
 			if entry.file_type().is_dir() {
 				// jb retains directories whose name is a prefix of a package, and
@@ -206,12 +244,12 @@ impl<'a> Vendor<'a> {
 					.all(|c| matches!(c, std::path::Component::Normal(_))),
 				"invalid legacy name: {name}"
 			);
-			let link = self.dir().join(relative);
+			let link = self.dir.join(relative);
 			let parent = link.parent().expect("legacy name has a vendor parent");
 			ensure!(
 				!parent
 					.ancestors()
-					.take_while(|dir| *dir != self.dir())
+					.take_while(|dir| *dir != self.dir)
 					.any(Path::is_symlink),
 				"legacy name parent is a symlink: {name}"
 			);
@@ -241,23 +279,18 @@ impl<'a> Vendor<'a> {
 }
 
 impl Resolution<'_> {
-	fn ensure(
-		&mut self,
-		direct: &Dependencies,
-		parent: &Path,
-		installed: &mut Dependencies,
-	) -> Result<()> {
+	fn ensure(&mut self, direct: &Dependencies, parent: &Path) -> Result<()> {
 		// Resolve every dependency at this level before descending. In a diamond,
 		// the lock or the first dependency chosen for that name takes precedence.
 		for (key, dep) in direct {
-			if installed.contains_key(key) {
+			if self.installed.contains_key(key) {
 				continue;
 			}
 			let mut requested = dep.clone();
 			let lock = self.locks.get(key);
 			if let Some(lock) = lock {
 				if self.vendor.matches_lock(key, lock) {
-					installed.insert(key.clone(), lock.clone());
+					self.installed.insert(key.clone(), lock.clone());
 					continue;
 				}
 				requested.version.clone_from(&lock.version);
@@ -267,61 +300,22 @@ impl Resolution<'_> {
 				.vendor
 				.fetch(key, requested, parent, sum)
 				.with_context(|| format!("downloading {key}"))?;
-			self.locks.insert(key.clone(), resolved.clone());
-			installed.insert(key.clone(), resolved);
+			self.installed.insert(key.clone(), resolved);
 		}
 
 		for key in direct.keys() {
-			if installed[key].single || !self.expanded.insert(key.clone()) {
+			if self.installed[key].single || !self.expanded.insert(key.clone()) {
 				continue;
 			}
-			let path = self.vendor.dir().join(key);
-			let manifest =
-				match JsonnetFile::read(&path.join(MANIFEST), &self.vendor.bundler.workdir) {
-					Ok(manifest) => manifest,
-					Err(err) if missing(&err) => continue,
-					Err(err) => {
-						return Err(err).with_context(|| format!("loading dependencies of {key}"));
-					}
-				};
-			let parent: PathBuf = path.canonicalize()?;
-			self.ensure(&manifest.dependencies, &parent, installed)?;
+			let path = self.vendor.dir.join(key);
+			let Some(manifest) =
+				JsonnetFile::read_optional(&path.join(MANIFEST), self.vendor.workdir)
+					.with_context(|| format!("loading dependencies of {key}"))?
+			else {
+				continue;
+			};
+			self.ensure(&manifest.dependencies, &path.canonicalize()?)?;
 		}
 		Ok(())
-	}
-}
-
-fn hash_dir(dir: &Path) -> String {
-	let mut hash = Sha256::new();
-	// jb hashes concatenated file contents in depth-first lexical path order.
-	// Its walk stops at the first unreadable entry, including a dangling symlink.
-	for entry in WalkDir::new(dir).sort_by_file_name() {
-		let Ok(entry) = entry else { break };
-		if entry.file_type().is_dir() {
-			continue;
-		}
-		if !entry.path().is_file() {
-			break;
-		}
-		if File::open(entry.path())
-			.and_then(|file| hash_file(file, &mut hash))
-			.is_err()
-		{
-			break;
-		}
-	}
-	STANDARD.encode(hash.finalize())
-}
-
-fn hash_file(file: File, hash: &mut Sha256) -> io::Result<()> {
-	let mut file = BufReader::new(file);
-	loop {
-		let data = file.fill_buf()?;
-		if data.is_empty() {
-			return Ok(());
-		}
-		hash.update(data);
-		let size = data.len();
-		file.consume(size);
 	}
 }
