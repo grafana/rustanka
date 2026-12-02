@@ -123,7 +123,7 @@ Status is relative to [Tanka](https://github.com/grafana/tanka) (`tk`). ✅ impl
 | Kustomize (`std.native('kustomizeBuild')`) | ✅ | ✅ | |
 | `--jsonnet-implementation` (`go`, `binary:…`, `c++`, `reference`) | ✅ | ❌ | Always uses built-in jrsonnet. Tracking: [#23](https://github.com/grafana/rustanka/issues/23), [#33](https://github.com/grafana/rustanka/issues/33), [#34](https://github.com/grafana/rustanka/issues/34) |
 | `spec.exportJsonnetImplementation` | ✅ | ➖ | No-op: evaluation is always jrsonnet |
-| jsonnet-bundler (`jb`) | ➖ | ➖ | External tool. Planned as `rtk bundler`: [#27](https://github.com/grafana/rustanka/issues/27) |
+| jsonnet-bundler (`jb`) | ➖ | ✅ | `rtk bundler` supports `init`, `install`, `update`, and `rewrite`. |
 
 ### Rustanka-only / planned
 
