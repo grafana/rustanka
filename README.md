@@ -121,9 +121,27 @@ Status is relative to [Tanka](https://github.com/grafana/tanka) (`tk`). ✅ impl
 | Helm templating (`std.native('helmTemplate')`) | ✅ | ✅ | |
 | Helm chart vendoring (`tool charts`) | ✅ | ✅ | |
 | Kustomize (`std.native('kustomizeBuild')`) | ✅ | ✅ | |
-| `--jsonnet-implementation` (`go`, `binary:…`, `c++`, `reference`) | ✅ | ❌ | Always uses built-in jrsonnet. Tracking: [#23](https://github.com/grafana/rustanka/issues/23), [#33](https://github.com/grafana/rustanka/issues/33), [#34](https://github.com/grafana/rustanka/issues/34) |
-| `spec.exportJsonnetImplementation` | ✅ | ➖ | No-op: evaluation is always jrsonnet |
+| `--jsonnet-implementation` | ✅ | ✅ | Supports `binary:<path>`, `jrsonnet`, and `c++` (alias `reference`). `go` leaves the choice to project configuration. |
+| `spec.exportJsonnetImplementation` | ✅ | ✅ | Sets the interpreter for an environment. |
 | jsonnet-bundler (`jb`) | ➖ | ➖ | External tool. Planned as `rtk bundler`: [#27](https://github.com/grafana/rustanka/issues/27) |
+
+### External Jsonnet interpreters
+
+Use `rtk eval --jsonnet-implementation binary:jsonnet <path>` to find
+`jsonnet` on `PATH`, or pass a path to the executable after `binary:`.
+You can also set `spec.jsonnetImplementation` in `tkrc.yaml` for a
+project or `spec.exportJsonnetImplementation` for an environment. The CLI
+choice takes precedence over the project choice, which takes precedence over
+the environment choice. External interpreters use the Jsonnet CLI and return
+JSON. Tanka's native functions are unavailable in those subprocesses.
+
+Rustanka uses its embedded interpreter by default for binary paths that end in
+`jrsonnet`. To run the named executable, set this in the project's `tkrc.yaml`.
+
+```yaml
+spec:
+  zealouslyUseNativeImplementation: false
+```
 
 ### Rustanka-only / planned
 

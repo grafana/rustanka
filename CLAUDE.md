@@ -444,7 +444,16 @@ make test
 
 In tk's `spec.json`, `exportJsonnetImplementation: binary:/usr/local/bin/jrsonnet` configures tk to use jrsonnet for Jsonnet evaluation instead of go-jsonnet. tk still handles manifest exporting.
 
-**rtk does not hand over to another binary, but it does imitate one.** Unless the reference interpreter was asked for (below), it evaluates with its own jrsonnet, and when an environment asks for a jrsonnet binary it formats the result the way that binary would have:
+Rustanka executes a Jsonnet CLI named by `binary:<path>` and reads its
+manifested JSON. The CLI choice takes precedence over `spec.jsonnetImplementation`
+in `tkrc.yaml`, then the environment's `spec.exportJsonnetImplementation`.
+External binaries have access to their own built-ins and receive the project's
+import paths, stack limit, external variables, and top-level arguments.
+
+By default, a binary path ending in `jrsonnet` uses the embedded evaluator.
+Set `spec.zealouslyUseNativeImplementation: false` in `tkrc.yaml` to run the
+named binary. When the embedded evaluator handles an environment requesting
+jrsonnet, it matches the binary's formatting:
 
 - `std.manifestYamlDoc` quotes values only when it quotes keys, rather than always
 - `std.manifestYamlStream` renders an empty stream as `...` rather than `---`
@@ -463,8 +472,7 @@ first: `--jsonnet-implementation c++` (or `reference`), a project's
 `tkrc.yaml`, then an environment's `exportJsonnetImplementation: c++`. A
 missing library, or any version but `v0.22.0`, fails the command; it never falls
 back to jrsonnet. `go` and `go-jsonnet` are accepted on the command line because
-`go` is tk's default, and mean no preference at all. A `binary:` path that is not
-jrsonnet is warned about once per engine and evaluated by jrsonnet.
+`go` is tk's default, and mean no preference at all.
 
 The C API returns manifested JSON, so the backend is eager: every visible field
 is forced, hidden fields are gone, and native functions only ever receive

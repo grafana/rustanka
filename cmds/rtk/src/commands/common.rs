@@ -71,11 +71,7 @@ impl FromStr for EvaluatorImplementation {
 			}
 			"c++" | "cxx" | "reference" => Ok(Self::Reference),
 			"jrsonnet" => Ok(Self::Jrsonnet),
-			value if value.starts_with("binary:") && value.ends_with("jrsonnet") => {
-				tracing::warn!("Treating {value} as the local jrsonnet implementation");
-				Ok(Self::Jrsonnet)
-			}
-			value if value.starts_with("binary:") => {
+			value if value.starts_with("binary:") && value.len() > "binary:".len() => {
 				Ok(Self::Binary(value["binary:".len()..].into()))
 			}
 			_ => anyhow::bail!(
@@ -441,6 +437,10 @@ mod tests {
 			(
 				"binary:/usr/local/bin/jsonnet",
 				JsonnetImplementation::Binary("/usr/local/bin/jsonnet".into()),
+			),
+			(
+				"binary:/usr/local/bin/jrsonnet",
+				JsonnetImplementation::Binary("/usr/local/bin/jrsonnet".into()),
 			),
 		] {
 			let args = Cli::try_parse_from(["rtk", "--jsonnet-implementation", flag])
