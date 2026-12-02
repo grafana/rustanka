@@ -34,14 +34,13 @@
 //! )?;
 //! ```
 
-pub mod builtin_schemas;
 pub mod diff;
 pub mod directives;
+mod json_merge;
 pub mod merge;
 pub mod schema;
 pub mod types;
 
-pub use builtin_schemas::{get_merge_keys, gvk_to_schema_type, MergeType, BUILTIN_SCHEMAS};
 pub use diff::{
 	create_three_way_merge_patch, create_three_way_merge_patch_with_options, diff_values,
 	require_key_unchanged, require_metadata_key_unchanged, DiffError, DiffOptions,
@@ -51,6 +50,7 @@ pub use directives::{
 	is_directive, strip_directives, DIRECTIVE_DELETE_FROM_PRIMITIVE_LIST_PREFIX, DIRECTIVE_PATCH,
 	DIRECTIVE_RETAIN_KEYS, DIRECTIVE_SET_ELEMENT_ORDER_PREFIX,
 };
+pub use json_merge::create_three_way_json_merge_patch;
 pub use merge::{merge_patches, MergeOptions};
-pub use schema::{BuiltinSchemaLookup, CombinedSchemaLookup, SchemaLookup};
+pub use schema::{BuiltinSchemaLookup, MergeType, OpenApiDocument, OpenApiV3, SchemaLookup};
 pub use types::{FieldSchema, PatchMeta, PatchStrategy, TypeSchema};

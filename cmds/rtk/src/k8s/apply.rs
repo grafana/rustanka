@@ -4,14 +4,17 @@
 //! using either client-side or server-side apply strategies.
 
 use kube::{
-	api::{Api, DeleteParams, DynamicObject, Patch, PatchParams},
+	api::{DeleteParams, DynamicObject, Patch, PatchParams},
 	core::GroupVersionKind,
 	Client,
 };
 use thiserror::Error;
 use tracing::instrument;
 
-use super::discovery::{gvk_from_manifest, ApiResourceCache, DiscoveredResource, DiscoveryError};
+use super::{
+	discovery::{ApiResourceCache, DiscoveryError},
+	resource::{ensure_annotations, ManifestIdentityError, ResolvedResource, ResourceId},
+};
 
 /// Errors that can occur during apply operations.
 #[derive(Debug, Error)]
@@ -50,6 +53,15 @@ pub enum ApplyError {
 	ManifestConversion(#[source] serde_json::Error),
 }
 
+impl From<ManifestIdentityError> for ApplyError {
+	fn from(error: ManifestIdentityError) -> Self {
+		match error {
+			ManifestIdentityError::MissingApiVersionOrKind => Self::MissingApiVersionOrKind,
+			ManifestIdentityError::MissingName => Self::MissingName,
+		}
+	}
+}
+
 impl ApplyError {
 	fn is_missing_discovery(&self) -> bool {
 		match self {
@@ -64,7 +76,6 @@ impl ApplyError {
 /// Engine for applying resources to a Kubernetes cluster.
 pub struct ApplyEngine {
 	client: Client,
-	api_cache: Option<ApiResourceCache>,
 	default_namespace: String,
 	server_side: bool,
 	force: bool,
@@ -75,171 +86,108 @@ impl ApplyEngine {
 	pub fn new(client: Client, default_namespace: String, server_side: bool, force: bool) -> Self {
 		Self {
 			client,
-			api_cache: None,
 			default_namespace,
 			server_side,
 			force,
 		}
 	}
 
-	pub(crate) async fn apply_when_discovered(
+	/// Apply a single manifest to the cluster.
+	#[allow(dead_code, reason = "used by library callers")]
+	pub async fn apply_manifest(&self, manifest: &serde_json::Value) -> Result<(), ApplyError> {
+		let resource = self.discover(ResourceId::from_manifest(manifest)?).await?;
+		self.apply_resolved(&resource, manifest).await
+	}
+
+	pub(crate) async fn apply_prepared(
 		&self,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
+		pending: bool,
 	) -> Result<(), ApplyError> {
-		use std::time::{Duration, Instant};
+		if !pending {
+			return self.apply_resolved(resource, manifest).await;
+		}
+
+		use std::time::Duration;
+		use tokio::time::Instant;
 		let deadline = Instant::now() + Duration::from_secs(30);
-		// CRD persistence and API discovery become visible at different times.
+		// A CRD's declared endpoint becomes usable only once discovery sees it.
 		loop {
-			match self.apply_manifest(manifest).await {
+			match self.discover(resource.id.clone()).await {
+				Ok(resource) => return self.apply_resolved(&resource, manifest).await,
 				Err(error) if error.is_missing_discovery() => {
 					if Instant::now() >= deadline {
 						return Err(ApplyError::DiscoveryTimeout {
-							kind: manifest
-								.get("kind")
-								.and_then(|value| value.as_str())
-								.unwrap_or_default()
-								.to_owned(),
-							name: manifest
-								.pointer("/metadata/name")
-								.and_then(|value| value.as_str())
-								.unwrap_or_default()
-								.to_owned(),
+							kind: resource.id.gvk.kind.clone(),
+							name: resource.id.name.clone(),
 						});
 					}
 					tokio::time::sleep(Duration::from_millis(200)).await;
 				}
-				result => return result,
+				Err(error) => return Err(error),
 			}
 		}
 	}
 
-	/// Apply a single manifest to the cluster.
-	#[instrument(skip(self, manifest), fields(
-		kind = manifest.get("kind").and_then(|v| v.as_str()).unwrap_or("unknown"),
-		name = manifest.pointer("/metadata/name").and_then(|v| v.as_str()).unwrap_or("unknown"),
-	))]
-	pub async fn apply_manifest(&self, manifest: &serde_json::Value) -> Result<(), ApplyError> {
-		let gvk = gvk_from_manifest(manifest).ok_or(ApplyError::MissingApiVersionOrKind)?;
-
-		let name = manifest
-			.pointer("/metadata/name")
-			.and_then(|v| v.as_str())
-			.ok_or(ApplyError::MissingName)?
-			.to_string();
-
-		// Build API cache if not already done
-		let api_cache = if let Some(ref cache) = self.api_cache {
-			cache.clone()
-		} else {
-			let required_keys = std::iter::once(gvk.clone()).collect();
-			ApiResourceCache::build(&self.client, required_keys, false)
-				.await
-				.map_err(|e| ApplyError::BuildingApiCache(Box::new(e)))?
-		};
-
-		let discovered = api_cache
-			.lookup(&gvk)
+	async fn discover(&self, id: ResourceId) -> Result<ResolvedResource, ApplyError> {
+		let cache = ApiResourceCache::build(&self.client, [id.gvk.clone()].into(), false)
+			.await
+			.map_err(|error| ApplyError::BuildingApiCache(Box::new(error)))?;
+		let discovered = cache
+			.lookup(&id.gvk)
 			.ok_or_else(|| ApplyError::UnknownResourceType {
-				api_version: gvk.api_version(),
-				kind: gvk.kind.clone(),
-			})?
-			.clone();
-
-		let namespace = self.get_namespace(manifest, &discovered);
-		let api = self.dynamic_api(&discovered.api_resource, namespace.as_deref());
-
-		// Ensure annotations exists (kubectl always includes this)
-		let manifest = ensure_annotations(manifest);
-
-		if self.server_side {
-			// Server-side apply
-			let patch_params = PatchParams {
-				dry_run: false,
-				field_manager: Some("tanka".to_string()),
-				force: self.force,
-				..Default::default()
-			};
-
-			api.patch(&name, &patch_params, &Patch::Apply(&manifest))
-				.await
-				.map_err(|e| ApplyError::ApplyFailed {
-					kind: gvk.kind.clone(),
-					name: name.clone(),
-					source: Box::new(e),
-				})?;
-		} else {
-			// Client-side apply using strategic merge patch
-			let patch_params = PatchParams {
-				dry_run: false,
-				force: self.force,
-				..Default::default()
-			};
-
-			// Try strategic merge patch first, fall back to merge patch for
-			// custom resources
-			let result = api
-				.patch(&name, &patch_params, &Patch::Strategic(&manifest))
-				.await;
-
-			match result {
-				Ok(_) => {}
-				Err(kube::Error::Api(ref err)) if err.code == 415 => {
-					// Custom resources reject strategic merge during content-type
-					// negotiation, before the object lookup, so a missing object
-					// surfaces as 404 only on the merge patch retry. That must
-					// create, same as built-in types.
-					match api
-						.patch(&name, &patch_params, &Patch::Merge(manifest.clone()))
-						.await
-					{
-						Ok(_) => {}
-						Err(kube::Error::Api(ref err)) if err.code == 404 => {
-							self.create_object(&api, &gvk.kind, &name, &manifest)
-								.await?;
-						}
-						Err(e) => {
-							return Err(ApplyError::ApplyFailed {
-								kind: gvk.kind,
-								name,
-								source: Box::new(e),
-							});
-						}
-					}
-				}
-				Err(kube::Error::Api(ref err)) if err.code == 404 => {
-					self.create_object(&api, &gvk.kind, &name, &manifest)
-						.await?;
-				}
-				Err(e) => {
-					return Err(ApplyError::ApplyFailed {
-						kind: gvk.kind,
-						name,
-						source: Box::new(e),
-					});
-				}
-			}
-		}
-
-		Ok(())
+				api_version: id.gvk.api_version(),
+				kind: id.gvk.kind.clone(),
+			})?;
+		Ok(id.resolve(discovered.clone(), &self.default_namespace))
 	}
 
-	async fn create_object(
+	#[instrument(skip_all, fields(kind = %resource.id.gvk.kind, name = %resource.id.name))]
+	async fn apply_resolved(
 		&self,
-		api: &Api<DynamicObject>,
-		kind: &str,
-		name: &str,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
 	) -> Result<(), ApplyError> {
-		let obj: DynamicObject =
-			serde_json::from_value(manifest.clone()).map_err(ApplyError::ManifestConversion)?;
-		api.create(&Default::default(), &obj)
-			.await
-			.map_err(|e| ApplyError::ApplyFailed {
-				kind: kind.to_string(),
-				name: name.to_string(),
-				source: Box::new(e),
-			})?;
-		Ok(())
+		let api = resource.api(&self.client);
+		let id = &resource.id;
+		let manifest = ensure_annotations(manifest);
+
+		let result = if self.server_side {
+			let mut params = PatchParams::apply("tanka");
+			params.force = self.force;
+			api.patch(&id.name, &params, &Patch::Apply(&manifest)).await
+		} else {
+			let params = PatchParams {
+				force: self.force,
+				..Default::default()
+			};
+			let result = api
+				.patch(&id.name, &params, &Patch::Strategic(&manifest))
+				.await;
+			let result = match result {
+				Err(kube::Error::Api(ref error)) if error.code == 415 => {
+					api.patch(&id.name, &params, &Patch::Merge(&manifest)).await
+				}
+				result => result,
+			};
+			match result {
+				Err(kube::Error::Api(ref error)) if error.code == 404 => {
+					let object: DynamicObject =
+						serde_json::from_value(manifest).map_err(ApplyError::ManifestConversion)?;
+					api.create(&Default::default(), &object).await
+				}
+				result => result,
+			}
+		};
+
+		result
+			.map(|_| ())
+			.map_err(|source| ApplyError::ApplyFailed {
+				kind: id.gvk.kind.clone(),
+				name: id.name.clone(),
+				source: Box::new(source),
+			})
 	}
 
 	/// Delete a resource from the cluster.
@@ -263,29 +211,23 @@ impl ApplyEngine {
 		dry_run: Option<&str>,
 		force: bool,
 	) -> Result<Option<String>, ApplyError> {
-		// Build API cache if not already done
-		let api_cache = if let Some(ref cache) = self.api_cache {
-			cache.clone()
-		} else {
-			let required_keys = std::iter::once(gvk.clone()).collect();
-			ApiResourceCache::build(&self.client, required_keys, false)
-				.await
-				.map_err(|e| ApplyError::BuildingApiCache(Box::new(e)))?
+		let id = ResourceId {
+			gvk: gvk.clone(),
+			name: name.to_owned(),
+			namespace: namespace.map(str::to_owned),
 		};
+		self.delete_id(id, dry_run, force).await
+	}
 
-		let discovered = api_cache
-			.lookup(gvk)
-			.ok_or_else(|| ApplyError::UnknownResourceType {
-				api_version: gvk.api_version(),
-				kind: gvk.kind.clone(),
-			})?
-			.clone();
-
-		let namespace = match discovered.scope {
-			super::ResourceScope::Namespaced => Some(namespace.unwrap_or(&self.default_namespace)),
-			super::ResourceScope::ClusterWide => None,
-		};
-		let api = self.dynamic_api(&discovered.api_resource, namespace);
+	pub(crate) async fn delete_id(
+		&self,
+		id: ResourceId,
+		dry_run: Option<&str>,
+		force: bool,
+	) -> Result<Option<String>, ApplyError> {
+		let resource = self.discover(id).await?;
+		let api = resource.api(&self.client);
+		let ResourceId { gvk, name, .. } = resource.id;
 
 		if dry_run == Some("client") {
 			return Ok(None);
@@ -297,15 +239,15 @@ impl ApplyEngine {
 			..Default::default()
 		};
 
-		match api.delete(name, &delete_params).await {
+		match api.delete(&name, &delete_params).await {
 			Ok(_) => {}
 			Err(kube::Error::Api(error)) if error.code == 404 => {
 				return Ok(Some(error.to_string()));
 			}
 			Err(error) => {
 				return Err(ApplyError::DeleteFailed {
-					kind: gvk.kind.clone(),
-					name: name.to_string(),
+					kind: gvk.kind,
+					name,
 					source: Box::new(error),
 				});
 			}
@@ -313,50 +255,4 @@ impl ApplyEngine {
 
 		Ok(None)
 	}
-
-	/// Get the namespace for a manifest.
-	fn get_namespace(
-		&self,
-		manifest: &serde_json::Value,
-		discovered: &DiscoveredResource,
-	) -> Option<String> {
-		use super::ResourceScope;
-
-		match discovered.scope {
-			ResourceScope::Namespaced => {
-				let ns = manifest
-					.pointer("/metadata/namespace")
-					.and_then(|v| v.as_str())
-					.map(|s| s.to_string())
-					.unwrap_or_else(|| self.default_namespace.clone());
-				Some(ns)
-			}
-			ResourceScope::ClusterWide => None,
-		}
-	}
-
-	/// Create a dynamic API for the given resource.
-	fn dynamic_api(
-		&self,
-		ar: &kube::discovery::ApiResource,
-		namespace: Option<&str>,
-	) -> Api<DynamicObject> {
-		match namespace {
-			Some(ns) => Api::namespaced_with(self.client.clone(), ns, ar),
-			None => Api::all_with(self.client.clone(), ar),
-		}
-	}
-}
-
-/// Ensure metadata.annotations exists in the manifest.
-fn ensure_annotations(manifest: &serde_json::Value) -> serde_json::Value {
-	let mut manifest = manifest.clone();
-	if let serde_json::Value::Object(ref mut obj) = manifest {
-		if let Some(serde_json::Value::Object(ref mut metadata)) = obj.get_mut("metadata") {
-			metadata
-				.entry("annotations")
-				.or_insert(serde_json::json!({}));
-		}
-	}
-	manifest
 }

@@ -797,7 +797,13 @@ async fn mount_resources(
 			let merged = {
 				let resources = patch_resources.read().unwrap();
 				if let Some(existing) = resources.get(&(api_path.clone(), name.clone())) {
-					merge_json_with_type(existing.clone(), patch, merge_type)
+					if content_type_header(req).is_some_and(|ct| ct.split(';').next() == Some("application/merge-patch+json")) {
+						let mut merged = existing.clone();
+						json_patch::merge(&mut merged, &patch);
+						merged
+					} else {
+						merge_json_with_type(existing.clone(), patch, merge_type)
+					}
 				} else if is_server_side_apply_patch(req) {
 					// Server-side apply creates on missing objects; merge/strategic patch does not.
 					patch
@@ -816,7 +822,11 @@ async fn mount_resources(
 				}
 			};
 
-			let result = strip_strategic_merge_directives(merged.clone());
+			let result = if is_strategic_merge_patch(req) || is_server_side_apply_patch(req) {
+				strip_strategic_merge_directives(merged)
+			} else {
+				merged
+			};
 
 			// Strip empty metadata fields (annotations, labels) to match real K8s API behavior.
 			// Real K8s servers don't include empty maps in responses.

@@ -5,6 +5,7 @@ edition = "2021"
 description = "Mock Kubernetes API server for testing"
 
 [dependencies]
+json-patch = "4.1.0"
 bon = "3.8.2"
 rtk-k8s = { path = "../rtk-k8s" }
 k8s-openapi.workspace = true

@@ -190,3 +190,74 @@ async fn pending_crds_are_added_without_a_namespace_pending_message() {
 		}
 	}
 }
+
+#[tokio::test]
+async fn applies_the_manifest_that_changed_when_names_match_across_namespaces() {
+	let _ = rustls::crypto::ring::default_provider().install_default();
+	let config = |namespace, value| {
+		json!({
+			"apiVersion":"v1", "kind":"ConfigMap",
+			"metadata":{"name":"settings", "namespace":namespace},
+			"data":{"key":value}
+		})
+	};
+	let namespace = |name| json!({"apiVersion":"v1", "kind":"Namespace", "metadata":{"name":name}});
+	let server = rtk_k8s_mock::HttpMockK8sServer::builder()
+		.resources(vec![
+			namespace("alpha"),
+			namespace("beta"),
+			config("alpha", "unchanged"),
+			config("beta", "old"),
+		])
+		.build()
+		.start()
+		.await;
+
+	let project = tempfile::tempdir().unwrap();
+	std::fs::write(project.path().join("jsonnetfile.json"), "{}").unwrap();
+	std::fs::write(
+		project.path().join("main.jsonnet"),
+		json!({
+			"apiVersion":"tanka.dev/v1alpha1", "kind":"Environment",
+			"metadata":{"name":"same-names"},
+			"spec":{"contextNames":["mock-context"]},
+			"data":{"a":config("alpha", "unchanged"),"b":config("beta", "new")},
+		})
+		.to_string(),
+	)
+	.unwrap();
+
+	let mut spec = rtk_spec::canonical::EnvironmentSpec::default();
+	spec.context_names = vec!["mock-context".into()];
+	let connection = ClusterConnection::from_spec_with_kubeconfig(&spec, server.kubeconfig())
+		.await
+		.unwrap();
+	apply_environment(
+		project.path(),
+		Some(connection),
+		rtk_jsonnet::Options::default(),
+		ApplyOpts {
+			diff_strategy: Some(DiffStrategy::Subset),
+			apply_strategy: Some(ApplyStrategy::Client),
+			auto_approve: AutoApprove::Always,
+			color: ColorMode::Never,
+			..Default::default()
+		},
+		&mut Vec::new(),
+	)
+	.await
+	.unwrap();
+
+	let writes: Vec<_> = server
+		.http_exchanges()
+		.into_iter()
+		.filter(|exchange| exchange.method == "PATCH")
+		.collect();
+	assert_eq!(writes.len(), 1);
+	assert_eq!(
+		writes[0].path,
+		"/api/v1/namespaces/beta/configmaps/settings"
+	);
+	let body: serde_json::Value = serde_json::from_str(&writes[0].request_body).unwrap();
+	assert_eq!(body["data"]["key"], "new");
+}
