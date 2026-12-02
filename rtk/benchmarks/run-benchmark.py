@@ -58,6 +58,8 @@ class Test:
     name: str
     description: str = ""
     command: str = ""  # Empty for diff benchmarks (implicit command)
+    cwd: str = "."  # Relative to the fixtures root
+    prepare: str | None = None  # Overrides the suite's prepare command
 
 
 @dataclass
@@ -89,6 +91,7 @@ class BenchmarkConfig:
         #                (e.g. helm), benchmarked rtk-vs-tk-vs-base, no mock server
         #   - diff:      pre-existing fixtures_dir with implicit `diff` commands
         #                and a mock Kubernetes server
+        fixture_generator = data.get("fixture_generator")
         if "fixtures_dir" in data:
             fixtures = None
             fixtures_dir = str(repo_root / data["fixtures_dir"])
@@ -100,7 +103,9 @@ class BenchmarkConfig:
                 tests = [Test(name=t["name"]) for t in data["tests"]]
         else:
             mode = "generated"
-            fixtures = GeneratedFixtures(**data["fixtures"])
+            fixtures = GeneratedFixtures(**data["fixtures"]) if "fixtures" in data else None
+            if fixtures is None and not fixture_generator:
+                raise ValueError("generated benchmarks require fixtures or a fixture_generator")
             fixtures_dir = None
             tests = [Test(**t) for t in data["tests"]]
 
@@ -111,7 +116,7 @@ class BenchmarkConfig:
             tests=tests,
             mode=mode,
             fixtures=fixtures,
-            fixture_generator=data.get("fixture_generator"),
+            fixture_generator=fixture_generator,
             fixtures_dir=fixtures_dir,
             setup=data.get("setup"),
             prepare=data.get("prepare"),
@@ -293,7 +298,6 @@ class BenchmarkRunner:
 
     def generate_fixtures(self, fixtures_dir: Path) -> None:
         """Generate test fixtures for generated mode."""
-        assert self.config.fixtures is not None
         self.fixtures_dir = fixtures_dir
 
         if self.config.fixture_generator:
@@ -304,6 +308,7 @@ class BenchmarkRunner:
             )
             return
 
+        assert self.config.fixtures is not None
         script = f"""
         set -euo pipefail
         NUM_STATIC_ENVS={self.config.fixtures.static_envs}
@@ -319,8 +324,7 @@ class BenchmarkRunner:
         """Get path variables for command substitution."""
         assert self.fixtures_dir is not None
 
-        # Static mode has no generated fixtures: commands cd into fixtures_dir
-        # and reference the environment as "." plus the {export_dir} target.
+        # Static projects and custom generators can use paths without environment counts.
         if self.config.fixtures is None:
             result = {
                 "repo_root": str(self.repo_root),
@@ -399,13 +403,17 @@ class BenchmarkRunner:
             result = result.replace(f"{{{key}}}", value)
         return result
 
-    def run_command(self, binary: str, command: str) -> subprocess.CompletedProcess:
+    def _test_directory(self, test: Test) -> Path:
+        assert self.fixtures_dir is not None
+        return self.fixtures_dir / test.cwd
+
+    def run_command(self, binary: str, command: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
         """Run a command with the given binary."""
         return subprocess.run(
-            ["sh", "-c", f"{binary} {command}"],
+            ["sh", "-c", f"{shlex.quote(binary)} {command}"],
             capture_output=True,
             text=True,
-            cwd=self.fixtures_dir,
+            cwd=cwd if cwd is not None else self.fixtures_dir,
         )
 
     def _clear_export_dir(self, export_dir: Path) -> None:
@@ -457,22 +465,19 @@ class BenchmarkRunner:
 
         When `skip_tk` is set, compare against rtk-base when available.
         """
-        if self.config.prepare:
+        cwd = self._test_directory(test)
+        prepare_command = test.prepare or self.config.prepare
+        if prepare_command:
             rtk_prepare = self.expand_command(
-                self.config.prepare, self.export_dir_rtk)
+                prepare_command, self.export_dir_rtk)
             subprocess.run(["sh", "-c", rtk_prepare],
-                           cwd=self.fixtures_dir, check=True)
-            if not self.config.skip_tk:
-                tk_prepare = self.expand_command(
-                    self.config.prepare, self.export_dir_tk)
-                subprocess.run(["sh", "-c", tk_prepare],
-                               cwd=self.fixtures_dir, check=True)
+                           cwd=cwd, check=True)
 
         rtk_command = self.expand_command(test.command, self.export_dir_rtk)
         print(f"Validating {test.name}... ",
               end="", file=sys.stderr, flush=True)
 
-        rtk_result = self.run_command(str(self.rtk), rtk_command)
+        rtk_result = self.run_command(str(self.rtk), rtk_command, cwd)
         if rtk_result.returncode != 0:
             print(
                 f"ERROR: rtk failed with exit code {rtk_result.returncode}", file=sys.stderr)
@@ -481,20 +486,23 @@ class BenchmarkRunner:
 
         if self.config.skip_tk:
             if self.rtk_base:
-                if self.config.prepare:
+                if prepare_command:
                     prepare = self.expand_command(
-                        self.config.prepare, self.export_dir_rtk_base)
+                        prepare_command, self.export_dir_rtk_base)
                     subprocess.run(["sh", "-c", prepare],
-                                   cwd=self.fixtures_dir, check=True)
+                                   cwd=cwd, check=True)
                 base_command = self.expand_command(test.command, self.export_dir_rtk_base)
-                base_result = self.run_command(str(self.rtk_base), base_command)
+                base_result = self.run_command(str(self.rtk_base), base_command, cwd)
                 self._validate_base_result(test, rtk_result, base_result)
             print("OK (rtk-base)" if self.rtk_base else "OK (rtk-only)",
                   file=sys.stderr, flush=True)
             return
 
+        if prepare_command:
+            tk_prepare = self.expand_command(prepare_command, self.export_dir_tk)
+            subprocess.run(["sh", "-c", tk_prepare], cwd=cwd, check=True)
         tk_command = self.expand_command(test.command, self.export_dir_tk)
-        tk_result = self.run_command("tk", tk_command)
+        tk_result = self.run_command("tk", tk_command, cwd)
 
         if tk_result.returncode != 0:
             print(
@@ -566,14 +574,16 @@ class BenchmarkRunner:
         if not self.rtk_base:
             return False
         # Run prepare for rtk-base if configured (e.g., clear export dir)
-        if self.config.prepare and self.export_dir_rtk_base:
+        cwd = self._test_directory(test)
+        prepare_command = test.prepare or self.config.prepare
+        if prepare_command and self.export_dir_rtk_base:
             rtk_base_prepare = self.expand_command(
-                self.config.prepare, self.export_dir_rtk_base)
+                prepare_command, self.export_dir_rtk_base)
             subprocess.run(["sh", "-c", rtk_base_prepare],
-                           cwd=self.fixtures_dir, check=False)
+                           cwd=cwd, check=False)
         rtk_base_command = self.expand_command(
             test.command, self.export_dir_rtk_base)
-        result = self.run_command(str(self.rtk_base), rtk_base_command)
+        result = self.run_command(str(self.rtk_base), rtk_base_command, cwd)
         if result.returncode != 0:
             print(
                 "  (rtk-base failed for this command, skipping)", file=sys.stderr)
@@ -595,32 +605,33 @@ class BenchmarkRunner:
 
         temp_md = output_file.with_suffix(f".{index}")
         temp_json = output_file.with_suffix(f".{index}.json")
-        cd_prefix = f"cd {self.fixtures_dir} && "
+        cd_prefix = f"cd {shlex.quote(str(self._test_directory(test)))} && "
 
         prepare_args = []
-        if self.config.prepare:
+        prepare_command = test.prepare or self.config.prepare
+        if prepare_command:
             if not self.config.skip_tk:
                 tk_prepare = self.expand_command(
-                    self.config.prepare, self.export_dir_tk)
+                    prepare_command, self.export_dir_tk)
                 prepare_args += [
-                    "--prepare", f"sh -c {shlex.quote(tk_prepare)}",
+                    "--prepare", f"sh -c {shlex.quote(cd_prefix + tk_prepare)}",
                 ]
             rtk_prepare = self.expand_command(
-                self.config.prepare, self.export_dir_rtk)
+                prepare_command, self.export_dir_rtk)
             prepare_args += [
-                "--prepare", f"sh -c {shlex.quote(rtk_prepare)}",
+                "--prepare", f"sh -c {shlex.quote(cd_prefix + rtk_prepare)}",
             ]
             if include_rtk_base:
                 rtk_base_prepare = self.expand_command(
-                    self.config.prepare, self.export_dir_rtk_base)
+                    prepare_command, self.export_dir_rtk_base)
                 prepare_args += [
-                    "--prepare", f"sh -c {shlex.quote(rtk_base_prepare)}",
+                    "--prepare", f"sh -c {shlex.quote(cd_prefix + rtk_base_prepare)}",
                 ]
 
         # hyperfine -N (--shell=none) requires commands to be direct executables.
         # We wrap in sh -c and use shlex.quote() to properly escape inner quotes
         # (e.g., eval -e expressions with bracket notation and quoted keys).
-        rtk_inner = f"{cd_prefix}{self.rtk} {rtk_command} >/dev/null"
+        rtk_inner = f"{cd_prefix}{shlex.quote(str(self.rtk))} {rtk_command} >/dev/null"
         args = [
             "hyperfine", "-N",
             "--show-output",
@@ -641,7 +652,7 @@ class BenchmarkRunner:
         if include_rtk_base:
             rtk_base_command = self.expand_command(
                 test.command, self.export_dir_rtk_base)
-            rtk_base_inner = f"{cd_prefix}{self.rtk_base} {rtk_base_command} >/dev/null"
+            rtk_base_inner = f"{cd_prefix}{shlex.quote(str(self.rtk_base))} {rtk_base_command} >/dev/null"
             args.extend(
                 ["-n", "rtk-base", f"sh -c {shlex.quote(rtk_base_inner)}"])
 
@@ -828,9 +839,10 @@ class BenchmarkRunner:
                       f"(1 global + {self.config.fixtures.total_env_libs} env-specific)", flush=True)
             print(
                 f"- Total environments: {self.config.fixtures.total_envs}", flush=True)
-        else:
+        elif self.config.mode != "generated":
             print(
                 f"- Fixtures directory: `{self.config.fixtures_dir}`", flush=True)
+        if not self.config.fixtures:
             print(f"- Test cases: {len(self.config.tests)}", flush=True)
         print(flush=True)
 

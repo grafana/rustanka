@@ -91,6 +91,9 @@ jobs:
           - name: "Eval"
             config: "rtk/benchmarks/eval.yaml"
             id: "eval"
+          - name: "Bundler"
+            config: "rtk/benchmarks/bundler.yaml"
+            id: "bundler"
           - name: "Export (Full)"
             config: "rtk/benchmarks/export-full.yaml"
             id: "export-full"
@@ -151,13 +154,14 @@ jobs:
         run: chmod +x bin/*
 
       - name: Install Tanka
-        if: matrix.benchmark.id != 'export-large'
+        if: matrix.benchmark.id != 'export-large' && matrix.benchmark.id != 'bundler'
         run: |
           curl -fSL -o "/usr/local/bin/tk" "https://github.com/grafana/tanka/releases/latest/download/tk-linux-amd64"
           chmod +x /usr/local/bin/tk
           tk --version
 
       - name: Install Helm
+        if: matrix.benchmark.id != 'bundler'
         run: |
           curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
           helm version
@@ -184,10 +188,17 @@ jobs:
           # Use pipefail to ensure the exit code from the benchmark script is preserved
           set -o pipefail
 
+          if [ "${{ matrix.benchmark.id }}" = "bundler" ]; then
+            export TMPDIR="$RUNNER_TEMP"
+          fi
+
           # Build args for benchmark script
           ARGS="--rtk-binary-path bin/rtk-current"
           if [ -f bin/rtk-base ]; then
-            ARGS="$ARGS --rtk-base-binary-path bin/rtk-base"
+            # The base of the PR that introduces bundler has no bundler command.
+            if [ "${{ matrix.benchmark.id }}" != "bundler" ] || bin/rtk-base bundler --help >/dev/null 2>&1; then
+              ARGS="$ARGS --rtk-base-binary-path bin/rtk-base"
+            fi
           fi
 
           if [ "${{ matrix.benchmark.id }}" = "export-large" ]; then

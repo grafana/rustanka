@@ -277,3 +277,43 @@ impl GitSource {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::GitSource;
+
+	#[test]
+	fn parses_jb_git_package_uris() {
+		for (uri, remote, subdir, revision) in [
+			(
+				"github.com/org/repo",
+				"https://github.com/org/repo.git",
+				"",
+				"master",
+			),
+			(
+				"https://gitlab.example.com/team/subgroup/repo.git/lib/widget@release/v2",
+				"https://gitlab.example.com/team/subgroup/repo.git",
+				"lib/widget",
+				"release/v2",
+			),
+			(
+				"ssh://git@example.com/team/repo.git/widget@v1",
+				"ssh://git@example.com/team/repo.git",
+				"widget",
+				"v1",
+			),
+			(
+				"git@example.com:team/repo.git/widget@v1",
+				"ssh://git@example.com/team/repo.git",
+				"widget",
+				"v1",
+			),
+		] {
+			let (source, version) = GitSource::parse(uri).unwrap();
+			assert_eq!(source.remote, remote, "{uri}");
+			assert_eq!(source.subdir, subdir, "{uri}");
+			assert_eq!(version, revision, "{uri}");
+		}
+	}
+}

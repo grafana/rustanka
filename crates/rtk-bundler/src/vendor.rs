@@ -319,3 +319,25 @@ impl Resolution<'_> {
 		Ok(())
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use std::fs;
+
+	use super::Vendor;
+
+	#[test]
+	fn checksums_file_contents_in_jb_walk_order() {
+		let package = tempfile::tempdir().unwrap();
+		let root = package.path();
+		fs::create_dir(root.join("b")).unwrap();
+		fs::write(root.join("z.libsonnet"), b"third").unwrap();
+		fs::write(root.join("b/main.libsonnet"), b"second").unwrap();
+		fs::write(root.join("a.libsonnet"), b"first").unwrap();
+
+		assert_eq!(
+			Vendor::checksum(root),
+			"49TAR3UgpyzIuJZKhjMwyFWMjkNrWDhoKb7A+fJyMkE="
+		);
+	}
+}
