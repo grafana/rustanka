@@ -4,6 +4,7 @@
 //! manifests against cluster state using various strategies.
 
 use std::{
+	borrow::Cow,
 	collections::{HashMap, HashSet},
 	fmt,
 	sync::Arc,
@@ -15,7 +16,7 @@ use kube::{
 	core::GroupVersionKind,
 	Client,
 };
-use rtk_k8s::strategicpatch::CombinedSchemaLookup;
+use rtk_k8s::strategicpatch::{self, BuiltinSchemaLookup};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::{sync::Semaphore, task::JoinSet};
@@ -26,6 +27,7 @@ use super::{
 	discovery::{gvk_from_manifest, ApiResourceCache, DiscoveredResource, DiscoveryError},
 	openapi::OpenApiSchemaCache,
 	redacted_object::{RedactedObject, UnredactedObject},
+	resource::{ensure_annotations, ManifestIdentityError, ResolvedResource, ResourceId},
 	ResourceScope,
 };
 use rtk_environments::export::Targets;
@@ -266,6 +268,39 @@ pub struct ResourceDiff {
 }
 
 impl ResourceDiff {
+	fn new(
+		id: &ResourceId,
+		status: DiffStatus,
+		current_yaml: String,
+		desired_yaml: String,
+	) -> Self {
+		Self {
+			gvk: id.gvk.clone(),
+			namespace: id.namespace.clone(),
+			name: id.name.clone(),
+			status,
+			current_yaml,
+			desired_yaml,
+		}
+	}
+
+	fn compare_identity(&self, other: &Self) -> std::cmp::Ordering {
+		(
+			&self.gvk.group,
+			&self.gvk.version,
+			&self.gvk.kind,
+			&self.namespace,
+			&self.name,
+		)
+			.cmp(&(
+				&other.gvk.group,
+				&other.gvk.version,
+				&other.gvk.kind,
+				&other.namespace,
+				&other.name,
+			))
+	}
+
 	/// Returns true if this diff represents a change.
 	pub fn has_changes(&self) -> bool {
 		self.status.has_changes()
@@ -334,11 +369,9 @@ pub struct DiffEngine {
 	default_namespace: String,
 }
 
-type ResourceKey = (GroupVersionKind, Option<String>, String);
-
 #[derive(Default)]
 struct LiveResources {
-	objects: HashMap<ResourceKey, Option<DynamicObject>>,
+	objects: HashMap<ResourceId, Option<DynamicObject>>,
 }
 
 impl LiveResources {
@@ -350,16 +383,101 @@ impl LiveResources {
 	}
 }
 
-/// Information extracted from a manifest for diff operations.
-struct ManifestInfo {
-	gvk: GroupVersionKind,
-	name: String,
-	namespace: Option<String>,
-	discovered: DiscoveredResource,
+pub(crate) struct ManifestDiff {
+	pub(crate) index: usize,
+	pub(crate) resource: Arc<ResolvedResource>,
+	pub(crate) diff: ResourceDiff,
+}
+
+#[derive(Clone)]
+struct PreparedManifest {
+	index: usize,
+	resource: Arc<ResolvedResource>,
+	manifest: Arc<serde_json::Value>,
+}
+
+impl From<ManifestIdentityError> for DiffError {
+	fn from(error: ManifestIdentityError) -> Self {
+		match error {
+			ManifestIdentityError::MissingApiVersionOrKind => Self::MissingApiVersionOrKind,
+			ManifestIdentityError::MissingName => Self::MissingName,
+		}
+	}
 }
 
 /// Maximum concurrent API operations for parallel diffing.
 const MAX_CONCURRENT_DIFF_OPS: usize = 8;
+
+/// The query shared by orphan detection and --list-ignored.
+struct PruneScan {
+	params: ListParams,
+	namespace: Option<String>,
+	targets: Option<Targets>,
+	kind_hints: Option<rustc_hash::FxHashSet<String>>,
+}
+
+impl PruneScan {
+	fn new(label: &str, options: PruneDetectionOptions<'_>) -> Self {
+		Self {
+			params: ListParams::default().labels(&format!("tanka.dev/environment={label}")),
+			namespace: options
+				.namespace
+				.filter(|namespace| !namespace.is_empty())
+				.map(str::to_owned),
+			targets: options.targets.cloned(),
+			kind_hints: options.targets.and_then(Targets::kind_hints),
+		}
+	}
+
+	fn resource_types<'a>(
+		&'a self,
+		cache: &'a ApiResourceCache,
+	) -> impl Iterator<Item = (&'a GroupVersionKind, &'a DiscoveredResource)> {
+		cache.iter().filter(|(gvk, discovered)| {
+			discovered
+				.capabilities
+				.supports_operation(kube::discovery::verbs::LIST)
+				&& (self.namespace.is_none() || discovered.scope == ResourceScope::Namespaced)
+				&& self
+					.kind_hints
+					.as_ref()
+					.is_none_or(|hints| hints.contains(&gvk.kind.to_lowercase()))
+		})
+	}
+
+	async fn list(
+		&self,
+		client: &Client,
+		gvk: &GroupVersionKind,
+		discovered: &DiscoveredResource,
+	) -> Result<Vec<(ResourceId, DynamicObject)>, DiffError> {
+		let list = discovered
+			.api(client, self.namespace.as_deref())
+			.list(&self.params)
+			.await
+			.map_err(|source| DiffError::PruneList {
+				kind: gvk.kind.clone(),
+				source: Box::new(source),
+			})?;
+		Ok(list
+			.into_iter()
+			.filter_map(|object| {
+				let name = object.metadata.name.as_ref()?;
+				if self.targets.as_ref().is_some_and(|targets| {
+					!targets.keeps_kind_name(&format!("{}/{name}", gvk.kind))
+				}) {
+					return None;
+				}
+				let id = ResourceId {
+					gvk: gvk.clone(),
+					namespace: object.metadata.namespace.clone(),
+					name: name.clone(),
+				};
+				Some((id, object))
+			})
+			.collect())
+	}
+}
 
 /// List live resources explicitly protected from pruning for this environment.
 pub async fn list_ignored_resources(
@@ -368,45 +486,21 @@ pub async fn list_ignored_resources(
 	namespace: Option<&str>,
 	targets: &Targets,
 ) -> Result<Vec<(String, String, Option<String>)>, DiffError> {
-	let namespace = namespace.filter(|namespace| !namespace.is_empty());
 	let cache = ApiResourceCache::build(client, HashSet::new(), true)
 		.await
 		.map_err(|source| DiffError::BuildingApiCache(Box::new(source)))?;
+	let scan = PruneScan::new(
+		env_label,
+		PruneDetectionOptions {
+			namespace,
+			targets: Some(targets),
+		},
+	);
 	let mut ignored = Vec::new();
-	let kind_hints = targets.kind_hints();
-	for (gvk, discovered) in cache.iter() {
-		if !discovered
-			.capabilities
-			.supports_operation(kube::discovery::verbs::LIST)
-			|| (namespace.is_some() && discovered.scope != ResourceScope::Namespaced)
-			|| kind_hints
-				.as_ref()
-				.is_some_and(|hints| !hints.contains(&gvk.kind.to_lowercase()))
-		{
-			continue;
-		}
-		let api: Api<DynamicObject> = match namespace {
-			Some(namespace) => {
-				Api::namespaced_with(client.clone(), namespace, &discovered.api_resource)
-			}
-			None => Api::all_with(client.clone(), &discovered.api_resource),
-		};
-		let selector = format!("tanka.dev/environment={env_label}");
-		let resources = api
-			.list(&ListParams::default().labels(&selector))
-			.await
-			.map_err(|source| DiffError::PruneList {
-				kind: gvk.kind.clone(),
-				source: Box::new(source),
-			})?;
-		for resource in resources {
-			let Some(name) = resource.metadata.name.clone() else {
-				continue;
-			};
-			if DiffEngine::is_prune_ignored(&resource)
-				&& targets.keeps_kind_name(&format!("{}/{name}", gvk.kind))
-			{
-				ignored.push((gvk.kind.clone(), name, resource.metadata.namespace));
+	for (gvk, discovered) in scan.resource_types(&cache) {
+		for (id, resource) in scan.list(client, gvk, discovered).await? {
+			if DiffEngine::is_prune_ignored(&resource) {
+				ignored.push((id.gvk.kind, id.name, id.namespace));
 			}
 		}
 	}
@@ -417,7 +511,7 @@ pub async fn list_ignored_resources(
 /// Result type for tasks in the shared worker pool.
 enum DiffTaskResult {
 	/// Result from diffing a manifest.
-	Diff(Result<ResourceDiff, DiffError>),
+	Diff(Result<ManifestDiff, DiffError>),
 	/// Result from scanning a resource type for deleted resources.
 	Prune(Result<Vec<PruneCandidate>, DiffError>),
 }
@@ -455,6 +549,7 @@ impl DiffEngine {
 
 		let openapi_cache = Arc::new(OpenApiSchemaCache::new(
 			connection.client().clone(),
+			connection.server_url(),
 			&connection.server_version().git_version,
 		));
 
@@ -468,46 +563,23 @@ impl DiffEngine {
 		})
 	}
 
-	/// Extract common manifest information needed for diff/validate operations.
-	fn extract_manifest_info(
+	fn resolve_manifest(
 		&self,
 		manifest: &serde_json::Value,
-	) -> Result<ManifestInfo, DiffError> {
-		let gvk = gvk_from_manifest(manifest).ok_or(DiffError::MissingApiVersionOrKind)?;
+	) -> Result<ResolvedResource, DiffError> {
+		let id = ResourceId::from_manifest(manifest)?;
+		let discovered =
+			self.api_cache
+				.lookup(&id.gvk)
+				.ok_or_else(|| DiffError::UnknownResourceType {
+					api_version: id.gvk.api_version(),
+					kind: id.gvk.kind.clone(),
+				})?;
+		Ok(id.resolve(discovered.clone(), &self.default_namespace))
+	}
 
-		let name = manifest
-			.pointer("/metadata/name")
-			.and_then(|v| v.as_str())
-			.ok_or(DiffError::MissingName)?
-			.to_string();
-
-		let discovered = self
-			.api_cache
-			.lookup(&gvk)
-			.ok_or_else(|| DiffError::UnknownResourceType {
-				api_version: gvk.api_version(),
-				kind: gvk.kind.clone(),
-			})?
-			.clone();
-
-		let namespace = match discovered.scope {
-			ResourceScope::Namespaced => {
-				let ns = manifest
-					.pointer("/metadata/namespace")
-					.and_then(|v| v.as_str())
-					.map(|s| s.to_string())
-					.unwrap_or_else(|| self.default_namespace.clone());
-				Some(ns)
-			}
-			ResourceScope::ClusterWide => None,
-		};
-
-		Ok(ManifestInfo {
-			gvk,
-			name,
-			namespace,
-			discovered,
-		})
+	pub(crate) fn is_pending(&self, resource: &ResolvedResource) -> bool {
+		self.api_cache.is_pending_crd(&resource.id.gvk)
 	}
 
 	async fn pending_addition_status(
@@ -528,6 +600,7 @@ impl DiffEngine {
 	}
 
 	/// Diff a single manifest against cluster state.
+	#[allow(dead_code, reason = "used by library callers")]
 	#[instrument(skip(self, manifest), fields(
 		kind = manifest.get("kind").and_then(|v| v.as_str()).unwrap_or("unknown"),
 		name = manifest.pointer("/metadata/name").and_then(|v| v.as_str()).unwrap_or("unknown"),
@@ -536,123 +609,65 @@ impl DiffEngine {
 		&self,
 		manifest: &serde_json::Value,
 	) -> Result<ResourceDiff, DiffError> {
-		let ManifestInfo {
-			gvk,
-			name,
-			namespace,
-			discovered,
-		} = self.extract_manifest_info(manifest)?;
-		let normalized_manifest = normalize_manifest_namespace(manifest, namespace.as_deref());
+		let resource = self.resolve_manifest(manifest)?;
+		self.diff_resolved(&resource, manifest, self.strategy).await
+	}
+
+	async fn diff_resolved(
+		&self,
+		resource: &ResolvedResource,
+		manifest: &serde_json::Value,
+		strategy: DiffStrategy,
+	) -> Result<ResourceDiff, DiffError> {
+		let id = &resource.id;
+		let manifest = normalize_manifest_namespace(manifest, id.namespace.as_deref());
 
 		if let Some(status) = self
-			.pending_addition_status(&gvk, namespace.as_deref())
+			.pending_addition_status(&id.gvk, id.namespace.as_deref())
 			.await?
 		{
-			return Ok(ResourceDiff {
-				gvk: gvk.clone(),
-				namespace,
-				name,
-				status,
-				current_yaml: String::new(),
-				desired_yaml: self.manifest_to_redacted_yaml(&normalized_manifest, &gvk)?,
-			});
+			let desired = self.manifest_to_redacted_yaml(&manifest, &id.gvk)?;
+			return Ok(ResourceDiff::new(id, status, String::new(), desired));
 		}
 
-		// Execute the appropriate diff strategy
-		match self.strategy {
-			DiffStrategy::Native => {
-				self.diff_native(&gvk, &name, namespace, &normalized_manifest, &discovered)
-					.await
-			}
-			DiffStrategy::Server => {
-				self.diff_server(&gvk, &name, namespace, &normalized_manifest, &discovered)
-					.await
-			}
+		match strategy {
 			DiffStrategy::Validate => {
-				self.diff_validate(&gvk, &name, namespace, &normalized_manifest, &discovered)
-					.await
+				self.validate_manifest(resource, &manifest).await?;
+				self.diff_native(resource, &manifest).await
 			}
-			DiffStrategy::Subset => {
-				self.diff_subset(&gvk, &name, namespace, &normalized_manifest, &discovered)
-					.await
-			}
+			DiffStrategy::Native => self.diff_native(resource, &manifest).await,
+			DiffStrategy::Server => self.diff_server(resource, &manifest).await,
+			DiffStrategy::Subset => self.diff_subset(resource, &manifest).await,
 		}
 	}
 
-	/// Validate a single manifest on the server using server-side apply dry-run.
-	///
-	/// This performs validation only, without computing a diff. Used by the
-	/// validate strategy to validate all resources before diffing any.
+	/// The validate strategy runs this phase for every resource before diffing any.
 	#[instrument(skip_all)]
-	async fn validate_manifest(&self, manifest: &serde_json::Value) -> Result<(), DiffError> {
-		let ManifestInfo {
-			gvk,
-			name,
-			namespace,
-			discovered,
-		} = self.extract_manifest_info(manifest)?;
-
-		if self.api_cache.is_pending_crd(&gvk) {
+	async fn validate_manifest(
+		&self,
+		resource: &ResolvedResource,
+		manifest: &serde_json::Value,
+	) -> Result<(), DiffError> {
+		if self.is_pending(resource) {
 			return Ok(());
 		}
 
-		let api = self.dynamic_api(&discovered.api_resource, namespace.as_deref());
-
-		// Validate on server using server-side apply with dry-run
-		let validate_params = PatchParams {
-			dry_run: true,
-			field_manager: Some("tanka".to_string()),
-			force: true,
-			..Default::default()
-		};
-
-		// Ensure annotations exists (kubectl always includes this)
-		let manifest = ensure_annotations(manifest);
-
-		api.patch(&name, &validate_params, &Patch::Apply(&manifest))
+		let id = &resource.id;
+		let manifest = ensure_annotations(&normalize_manifest_namespace(
+			manifest,
+			id.namespace.as_deref(),
+		));
+		let params = PatchParams::apply("tanka").dry_run().force();
+		resource
+			.api(&self.client)
+			.patch(&id.name, &params, &Patch::Apply(&manifest))
 			.await
 			.map_err(|e| DiffError::ServerValidation {
-				kind: gvk.kind.clone(),
-				name: name.to_string(),
+				kind: id.gvk.kind.clone(),
+				name: id.name.clone(),
 				source: Box::new(e),
 			})?;
-
 		Ok(())
-	}
-
-	/// Diff a single manifest using the native strategy.
-	///
-	/// This forces the native strategy regardless of self.strategy. Used by the
-	/// validate strategy to diff all resources after validation.
-	#[instrument(skip_all)]
-	async fn diff_manifest_native(
-		&self,
-		manifest: &serde_json::Value,
-	) -> Result<ResourceDiff, DiffError> {
-		let ManifestInfo {
-			gvk,
-			name,
-			namespace,
-			discovered,
-		} = self.extract_manifest_info(manifest)?;
-
-		if let Some(status) = self
-			.pending_addition_status(&gvk, namespace.as_deref())
-			.await?
-		{
-			return Ok(ResourceDiff {
-				gvk: gvk.clone(),
-				namespace,
-				name,
-				status,
-				current_yaml: String::new(),
-				desired_yaml: self.manifest_to_redacted_yaml(manifest, &gvk)?,
-			});
-		}
-
-		// Always use native strategy
-		self.diff_native(&gvk, &name, namespace, manifest, &discovered)
-			.await
 	}
 
 	/// Diff all manifests against cluster state.
@@ -694,8 +709,7 @@ impl DiffEngine {
 		inject_labels: bool,
 		prune_options: PruneDetectionOptions<'_>,
 	) -> Result<Vec<ResourceDiff>, DiffError> {
-		// Validate prune requirements early
-		let do_prune = if with_prune {
+		let scan = if with_prune {
 			if !inject_labels {
 				return Err(DiffError::PruneRequiresInjectLabels);
 			}
@@ -703,17 +717,53 @@ impl DiffEngine {
 				tracing::warn!(
 					"--with-prune specified but environment has no label; skipping prune detection"
 				);
-				false
-			} else {
-				true
 			}
+			env_label.map(|label| PruneScan::new(label, prune_options))
 		} else {
-			false
+			None
 		};
+		let (manifests, orphans) = self.diff_batch(manifests, scan).await?;
+		let mut diffs: Vec<_> = manifests
+			.into_iter()
+			.map(|item| item.diff)
+			.chain(orphans)
+			.collect();
+		diffs.sort_by(ResourceDiff::compare_identity);
+		Ok(diffs)
+	}
 
-		// Validate strategy: validate ALL resources first, then diff
+	pub(crate) async fn diff_for_apply(
+		&self,
+		manifests: &[serde_json::Value],
+	) -> Result<Vec<ManifestDiff>, DiffError> {
+		let (mut diffs, _) = self.diff_batch(manifests, None).await?;
+		diffs.sort_by(|left, right| {
+			left.diff
+				.compare_identity(&right.diff)
+				.then(left.index.cmp(&right.index))
+		});
+		Ok(diffs)
+	}
+
+	async fn diff_batch(
+		&self,
+		manifests: &[serde_json::Value],
+		scan: Option<PruneScan>,
+	) -> Result<(Vec<ManifestDiff>, Vec<ResourceDiff>), DiffError> {
+		let manifests: Vec<_> = manifests
+			.iter()
+			.enumerate()
+			.map(|(index, manifest)| {
+				Ok(PreparedManifest {
+					index,
+					resource: Arc::new(self.resolve_manifest(manifest)?),
+					manifest: Arc::new(manifest.clone()),
+				})
+			})
+			.collect::<Result<_, DiffError>>()?;
+
 		if self.strategy == DiffStrategy::Validate {
-			self.validate_all_parallel(manifests).await?;
+			self.validate_all_parallel(&manifests).await?;
 		}
 
 		// Shared worker pool for all operations
@@ -721,12 +771,9 @@ impl DiffEngine {
 		let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIFF_OPS));
 		let mut join_set: JoinSet<DiffTaskResult> = JoinSet::new();
 
-		let manifests: Vec<Arc<serde_json::Value>> =
-			manifests.iter().cloned().map(Arc::new).collect();
-
 		// API versions are representations of the same live object; only its UID
 		// identifies it across every endpoint through which discovery can serve it.
-		let mut seen_uids = if do_prune {
+		let mut seen_uids = if scan.is_some() {
 			let live = self.fetch_live_manifests(&manifests).await?;
 			let uids = live.uids();
 			engine.live_resources = Some(Arc::new(live));
@@ -737,22 +784,10 @@ impl DiffEngine {
 
 		let engine = Arc::new(engine);
 
-		// Spawn diff tasks
-		let use_native = self.strategy == DiffStrategy::Validate;
-		Self::spawn_diff_tasks(&mut join_set, &engine, &semaphore, &manifests, use_native);
+		Self::spawn_diff_tasks(&mut join_set, &engine, &semaphore, &manifests);
 
-		// Spawn prune tasks (one per resource type)
-		if do_prune {
-			let label = env_label.expect("checked above");
-			Self::spawn_prune_tasks(
-				&mut join_set,
-				&engine,
-				&semaphore,
-				&manifests,
-				label,
-				&self.api_cache,
-				prune_options,
-			);
+		if let Some(scan) = scan {
+			Self::spawn_prune_tasks(&mut join_set, &engine, &semaphore, &manifests, scan);
 		}
 
 		// Collect all results
@@ -767,40 +802,17 @@ impl DiffEngine {
 			}
 		}
 
-		candidates.sort_by(|a, b| {
-			(
-				&a.diff.gvk.group,
-				&a.diff.gvk.version,
-				&a.diff.gvk.kind,
-				&a.diff.namespace,
-				&a.diff.name,
-			)
-				.cmp(&(
-					&b.diff.gvk.group,
-					&b.diff.gvk.version,
-					&b.diff.gvk.kind,
-					&b.diff.namespace,
-					&b.diff.name,
-				))
-		});
-		for candidate in candidates {
-			if candidate.uid.is_some_and(|uid| !seen_uids.insert(uid)) {
-				continue;
-			}
-			diffs.push(candidate.diff);
-		}
-
-		diffs.sort_by(|a, b| {
-			a.gvk
-				.group
-				.cmp(&b.gvk.group)
-				.then_with(|| a.gvk.version.cmp(&b.gvk.version))
-				.then_with(|| a.gvk.kind.cmp(&b.gvk.kind))
-				.then_with(|| a.namespace.cmp(&b.namespace))
-				.then_with(|| a.name.cmp(&b.name))
-		});
-
-		Ok(diffs)
+		candidates.sort_by(|left, right| left.diff.compare_identity(&right.diff));
+		let orphans = candidates
+			.into_iter()
+			.filter_map(|candidate| {
+				candidate
+					.uid
+					.is_none_or(|uid| seen_uids.insert(uid))
+					.then_some(candidate.diff)
+			})
+			.collect();
+		Ok((diffs, orphans))
 	}
 
 	/// Spawn diff tasks into the shared worker pool.
@@ -808,9 +820,12 @@ impl DiffEngine {
 		join_set: &mut JoinSet<DiffTaskResult>,
 		engine: &Arc<Self>,
 		semaphore: &Arc<Semaphore>,
-		manifests: &[Arc<serde_json::Value>],
-		use_native: bool,
+		manifests: &[PreparedManifest],
 	) {
+		let strategy = match engine.strategy {
+			DiffStrategy::Validate => DiffStrategy::Native,
+			strategy => strategy,
+		};
 		for manifest in manifests {
 			let manifest = manifest.clone();
 			let engine = engine.clone();
@@ -821,44 +836,45 @@ impl DiffEngine {
 					Ok(permit) => permit,
 					Err(_) => return DiffTaskResult::Diff(Err(DiffError::SemaphoreClosed)),
 				};
-				let result = if use_native {
-					engine.diff_manifest_native(&manifest).await
-				} else {
-					engine.diff_manifest(&manifest).await
-				};
-				DiffTaskResult::Diff(result)
+				let PreparedManifest {
+					index,
+					resource,
+					manifest,
+				} = manifest;
+				let result = engine.diff_resolved(&resource, &manifest, strategy).await;
+				DiffTaskResult::Diff(result.map(|diff| ManifestDiff {
+					index,
+					resource,
+					diff,
+				}))
 			});
 		}
 	}
 
 	async fn fetch_live_manifests(
 		&self,
-		manifests: &[Arc<serde_json::Value>],
+		manifests: &[PreparedManifest],
 	) -> Result<LiveResources, DiffError> {
 		let mut tasks = JoinSet::new();
 		let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIFF_OPS));
 		for manifest in manifests {
-			let info = self.extract_manifest_info(manifest)?;
-			let api = self.dynamic_api(&info.discovered.api_resource, info.namespace.as_deref());
+			let api = manifest.resource.api(&self.client);
+			let id = manifest.resource.id.clone();
 			let semaphore = semaphore.clone();
 			tasks.spawn(async move {
 				let _permit = semaphore
 					.acquire()
 					.await
 					.map_err(|_| DiffError::SemaphoreClosed)?;
-				api.get_opt(&info.name)
-					.await
-					.map(|resource| {
-						(
-							(info.gvk.clone(), info.namespace, info.name.clone()),
-							resource,
-						)
-					})
-					.map_err(|error| DiffError::FetchResource {
-						kind: info.gvk.kind,
-						name: info.name,
-						source: Box::new(error),
-					})
+				let object =
+					api.get_opt(&id.name)
+						.await
+						.map_err(|error| DiffError::FetchResource {
+							kind: id.gvk.kind.clone(),
+							name: id.name.clone(),
+							source: Box::new(error),
+						})?;
+				Ok::<_, DiffError>((id, object))
 			});
 		}
 		let mut live = LiveResources::default();
@@ -869,214 +885,93 @@ impl DiffEngine {
 		Ok(live)
 	}
 
-	/// Build a set of (apiVersion, kind, namespace, name) from manifests for prune detection.
-	///
-	/// For namespaced resources without an explicit namespace, uses the default namespace.
-	/// This ensures manifests relying on spec.namespace match cluster resources.
-	fn build_manifest_keys(
-		manifests: &[Arc<serde_json::Value>],
-		api_cache: &ApiResourceCache,
-		default_namespace: &str,
-	) -> HashSet<(String, String, Option<String>, String)> {
-		manifests
-			.iter()
-			.filter_map(|m| {
-				let api_version = m.get("apiVersion")?.as_str()?.to_string();
-				let kind = m.get("kind")?.as_str()?.to_string();
-				let name = m.pointer("/metadata/name")?.as_str()?.to_string();
-				let gvk = gvk_from_manifest(m)?;
-				let discovered = api_cache.lookup(&gvk);
-				let namespace = match discovered.map(|d| d.scope) {
-					Some(ResourceScope::Namespaced) => Some(
-						m.pointer("/metadata/namespace")
-							.and_then(|v| v.as_str())
-							.unwrap_or(default_namespace)
-							.to_string(),
-					),
-					Some(ResourceScope::ClusterWide) => None,
-					// Unknown type: preserve current behavior as best-effort fallback.
-					None => m
-						.pointer("/metadata/namespace")
-						.and_then(|v| v.as_str())
-						.map(|s| s.to_string()),
-				};
-				Some((api_version, kind, namespace, name))
-			})
-			.collect()
-	}
-
 	/// Spawn prune detection tasks into the shared worker pool.
 	fn spawn_prune_tasks(
 		join_set: &mut JoinSet<DiffTaskResult>,
 		engine: &Arc<Self>,
 		semaphore: &Arc<Semaphore>,
-		manifests: &[Arc<serde_json::Value>],
-		env_label: &str,
-		api_cache: &ApiResourceCache,
-		options: PruneDetectionOptions<'_>,
+		manifests: &[PreparedManifest],
+		scan: PruneScan,
 	) {
-		let manifest_keys = Arc::new(Self::build_manifest_keys(
-			manifests,
-			api_cache,
-			&engine.default_namespace,
-		));
-		let label = env_label.to_string();
-		let namespace = options
-			.namespace
-			.filter(|namespace| !namespace.is_empty())
-			.map(str::to_string);
-		let targets = options.targets.cloned().map(Arc::new);
-		// Whole resource types can be left unasked for when every target names a
-		// kind outright; anything less and every kind has to be considered.
-		let kind_hints = options.targets.and_then(Targets::kind_hints);
-
-		for (gvk, discovered) in api_cache.iter() {
-			// Skip resources that don't support list operation
-			if !discovered
-				.capabilities
-				.supports_operation(kube::discovery::verbs::LIST)
-			{
-				continue;
-			}
-			if namespace.is_some() && discovered.scope != ResourceScope::Namespaced {
-				continue;
-			}
-			if kind_hints
-				.as_ref()
-				.is_some_and(|hints| !hints.contains(&gvk.kind.to_lowercase()))
-			{
-				continue;
-			}
-
+		let manifest_keys: Arc<HashSet<_>> = Arc::new(
+			manifests
+				.iter()
+				.map(|manifest| manifest.resource.id.clone())
+				.collect(),
+		);
+		let scan = Arc::new(scan);
+		for (gvk, discovered) in scan.resource_types(&engine.api_cache) {
 			let engine = engine.clone();
 			let sem = semaphore.clone();
 			let gvk = gvk.clone();
 			let discovered = discovered.clone();
 			let manifest_keys = manifest_keys.clone();
-			let label = label.clone();
-			let namespace = namespace.clone();
-			let targets = targets.clone();
+			let scan = scan.clone();
 
 			join_set.spawn(async move {
 				let _permit = match sem.acquire().await {
 					Ok(permit) => permit,
 					Err(_) => return DiffTaskResult::Prune(Err(DiffError::SemaphoreClosed)),
 				};
-				let result = engine
-					.find_deleted_for_type(
-						&gvk,
-						&discovered,
-						&manifest_keys,
-						&label,
-						namespace.as_deref(),
-						targets.as_deref(),
-					)
-					.await;
-				DiffTaskResult::Prune(result)
+				DiffTaskResult::Prune(
+					engine
+						.find_deleted_for_type(&scan, &gvk, &discovered, &manifest_keys)
+						.await,
+				)
 			});
 		}
 	}
 
-	/// Find deleted resources for a single resource type.
 	#[instrument(skip_all, fields(kind = %gvk.kind))]
 	async fn find_deleted_for_type(
 		&self,
+		scan: &PruneScan,
 		gvk: &GroupVersionKind,
 		discovered: &DiscoveredResource,
-		manifest_keys: &HashSet<(String, String, Option<String>, String)>,
-		env_label: &str,
-		namespace_filter: Option<&str>,
-		targets: Option<&Targets>,
+		manifest_keys: &HashSet<ResourceId>,
 	) -> Result<Vec<PruneCandidate>, DiffError> {
-		let label_selector = format!("tanka.dev/environment={}", env_label);
-		let list_params = ListParams::default().labels(&label_selector);
-
-		let api: Api<DynamicObject> = match namespace_filter {
-			Some(namespace) => {
-				Api::namespaced_with(self.client.clone(), namespace, &discovered.api_resource)
-			}
-			None => Api::all_with(self.client.clone(), &discovered.api_resource),
-		};
-
-		let resources = match api.list(&list_params).await {
-			Ok(list) => list,
-			Err(e) => {
-				return Err(DiffError::PruneList {
-					kind: gvk.kind.clone(),
-					source: Box::new(e),
-				});
-			}
-		};
-
 		let mut deleted = Vec::new();
-		for resource in resources {
-			let Some(name) = resource.metadata.name.clone() else {
-				continue;
-			};
-			let namespace = resource.metadata.namespace.clone();
-			if targets
-				.is_some_and(|targets| !targets.keeps_kind_name(&format!("{}/{}", gvk.kind, name)))
-			{
-				continue;
-			}
-
-			let resource_key = (
-				gvk.api_version(),
-				gvk.kind.clone(),
-				namespace.clone(),
-				name.clone(),
-			);
-
-			if manifest_keys.contains(&resource_key) {
-				continue;
-			}
-
-			if Self::is_prune_ignored(&resource) {
+		for (id, resource) in scan.list(&self.client, gvk, discovered).await? {
+			if manifest_keys.contains(&id) || Self::is_prune_ignored(&resource) {
 				continue;
 			}
 
 			if !Self::is_directly_created(&resource) {
 				tracing::debug!(
-					kind = %gvk.kind,
-					name = %name,
+					kind = %id.gvk.kind,
+					name = %id.name,
 					"skipping resource - not directly created by Tanka/kubectl"
 				);
 				continue;
 			}
 
-			// Convert to redacted YAML for display
 			let current_yaml = serde_json::to_value(&resource)
 				.ok()
-				.map(|v| {
-					let unredacted = UnredactedObject::new(v, gvk.clone());
-					let redacted = RedactedObject::from(unredacted);
-					redacted.to_yaml().ok()
+				.and_then(|value| {
+					RedactedObject::from(UnredactedObject::new(value, id.gvk.clone()))
+						.to_yaml()
+						.ok()
 				})
-				.flatten()
 				.unwrap_or_default();
 
 			deleted.push(PruneCandidate {
-				uid: resource.metadata.uid.clone(),
+				uid: resource.metadata.uid,
 				diff: ResourceDiff {
-					gvk: gvk.clone(),
-					namespace,
-					name,
+					gvk: id.gvk,
+					namespace: id.namespace,
+					name: id.name,
 					status: DiffStatus::Deleted,
 					current_yaml,
 					desired_yaml: String::new(),
 				},
 			});
 		}
-
 		Ok(deleted)
 	}
 
 	/// Validate all manifests in parallel using server-side apply dry-run.
 	#[instrument(skip_all, fields(manifest_count = manifests.len()))]
-	async fn validate_all_parallel(
-		&self,
-		manifests: &[serde_json::Value],
-	) -> Result<(), DiffError> {
+	async fn validate_all_parallel(&self, manifests: &[PreparedManifest]) -> Result<(), DiffError> {
 		let engine = Arc::new(self.clone());
 		let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIFF_OPS));
 		let mut join_set = JoinSet::new();
@@ -1091,7 +986,9 @@ impl DiffEngine {
 					Ok(permit) => permit,
 					Err(_) => return Err(DiffError::SemaphoreClosed),
 				};
-				engine.validate_manifest(&manifest).await
+				engine
+					.validate_manifest(&manifest.resource, &manifest.manifest)
+					.await
 			});
 		}
 
@@ -1177,30 +1074,23 @@ impl DiffEngine {
 	#[instrument(skip_all)]
 	async fn diff_native(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
-		discovered: &DiscoveredResource,
 	) -> Result<ResourceDiff, DiffError> {
-		let api = self.dynamic_api(&discovered.api_resource, namespace.as_deref());
+		let id = &resource.id;
+		let gvk = &id.gvk;
 
 		// Try to get current state
-		let current = match self
-			.current_resource(gvk, name, namespace.as_deref(), discovered)
-			.await?
-		{
+		let current = match self.current_resource(resource).await? {
 			Some(obj) => obj,
 			None => {
 				// Resource doesn't exist - do dry-run create to get server-mutated version
-				return self.diff_create(gvk, name, namespace, manifest, &api).await;
+				return self.diff_create(resource, manifest).await;
 			}
 		};
 
-		let patch_params = PatchParams {
-			dry_run: true,
-			..Default::default()
-		};
+		let api = resource.api(&self.client);
+		let patch_params = PatchParams::default().dry_run();
 
 		// Get the original configuration from last-applied-configuration annotation
 		let original = get_last_applied_config(&current);
@@ -1211,59 +1101,46 @@ impl DiffEngine {
 		// Convert current to JSON for three-way merge
 		let current_json = serde_json::to_value(&current).map_err(DiffError::JsonSerialization)?;
 
-		// Create schema lookup for strategic merge (handles array merge keys)
-		// This combines built-in schemas with OpenAPI data for CRDs
-		let openapi_schema = self.openapi_cache.get_schema(gvk).await;
-		let schema = CombinedSchemaLookup::with_openapi_data(
-			&gvk.api_version(),
-			&gvk.kind,
-			openapi_schema.merge_keys,
-			openapi_schema.patch_strategies,
-			openapi_schema.type_refs,
-		);
-
-		// Create a three-way strategic merge patch
-		let patch = rtk_k8s::strategicpatch::create_three_way_merge_patch(
+		let version = gvk.api_version();
+		let document = self.openapi_cache.get_schema(gvk).await;
+		let schema = document
+			.as_ref()
+			.and_then(|doc| doc.schema(&version, &gvk.kind))
+			.unwrap_or_else(|| BuiltinSchemaLookup::new(&version, &gvk.kind));
+		let patch_failed = |source| DiffError::DryRunPatch {
+			kind: gvk.kind.clone(),
+			name: id.name.clone(),
+			source: Box::new(source),
+		};
+		let build_failed = |error| patch_failed(kube::Error::Service(Box::new(error)));
+		let patch = strategicpatch::create_three_way_merge_patch(
 			original.as_ref(),
 			&modified,
 			&current_json,
 			&schema,
 		)
-		.map_err(|e| DiffError::DryRunPatch {
-			kind: gvk.kind.clone(),
-			name: name.to_string(),
-			source: Box::new(kube::Error::Service(Box::new(std::io::Error::other(
-				e.to_string(),
-			)))),
-		})?;
+		.map_err(build_failed)?;
 
-		// Try strategic merge patch first (works for built-in types)
 		let merged = match api
-			.patch(name, &patch_params, &Patch::Strategic(&patch))
+			.patch(&id.name, &patch_params, &Patch::Strategic(&patch))
 			.await
 		{
-			Ok(result) => result,
-			Err(kube::Error::Api(ref err)) if err.code == 415 => {
-				// UnsupportedMediaType - CRD doesn't support strategic merge, fall back to merge patch
-				api.patch(name, &patch_params, &Patch::Merge(patch))
+			Err(kube::Error::Api(ref error)) if error.code == 415 => {
+				let patch = strategicpatch::create_three_way_json_merge_patch(
+					original.as_ref(),
+					&modified,
+					&current_json,
+				)
+				.map_err(build_failed)?;
+				api.patch(&id.name, &patch_params, &Patch::Merge(&patch))
 					.await
-					.map_err(|e| DiffError::DryRunPatch {
-						kind: gvk.kind.clone(),
-						name: name.to_string(),
-						source: Box::new(e),
-					})?
 			}
-			Err(e) => {
-				return Err(DiffError::DryRunPatch {
-					kind: gvk.kind.clone(),
-					name: name.to_string(),
-					source: Box::new(e),
-				})
-			}
-		};
+			result => result,
+		}
+		.map_err(patch_failed)?;
 
 		// Compare current vs merged
-		self.compute_diff(gvk, name, namespace, &current, &merged)
+		self.compute_diff(id, &current, &merged)
 	}
 
 	/// Diff a new resource by performing a dry-run CREATE.
@@ -1273,12 +1150,12 @@ impl DiffEngine {
 	#[instrument(skip_all)]
 	async fn diff_create(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
-		api: &Api<DynamicObject>,
 	) -> Result<ResourceDiff, DiffError> {
+		let id = &resource.id;
+		let gvk = &id.gvk;
+		let api = resource.api(&self.client);
 		let post_params = PostParams {
 			dry_run: true,
 			..Default::default()
@@ -1293,7 +1170,7 @@ impl DiffEngine {
 				.await
 				.map_err(|e| DiffError::DryRunCreate {
 					kind: gvk.kind.clone(),
-					name: name.to_string(),
+					name: id.name.clone(),
 					source: Box::new(e),
 				})?;
 
@@ -1317,14 +1194,12 @@ impl DiffEngine {
 			String::new()
 		};
 
-		Ok(ResourceDiff {
-			gvk: gvk.clone(),
-			namespace,
-			name: name.to_string(),
-			status: DiffStatus::Added,
+		Ok(ResourceDiff::new(
+			id,
+			DiffStatus::Added,
 			current_yaml,
 			desired_yaml,
-		})
+		))
 	}
 
 	/// Server diff strategy: server-side dry-run with force-conflicts.
@@ -1333,97 +1208,48 @@ impl DiffEngine {
 	#[instrument(skip_all)]
 	async fn diff_server(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
-		discovered: &DiscoveredResource,
 	) -> Result<ResourceDiff, DiffError> {
-		let api = self.dynamic_api(&discovered.api_resource, namespace.as_deref());
+		let id = &resource.id;
 
 		// Try to get current state
-		let current = match self
-			.current_resource(gvk, name, namespace.as_deref(), discovered)
-			.await?
-		{
+		let current = match self.current_resource(resource).await? {
 			Some(obj) => obj,
 			None => {
 				// Resource doesn't exist - do dry-run create to get server-mutated version
-				return self.diff_create(gvk, name, namespace, manifest, &api).await;
+				return self.diff_create(resource, manifest).await;
 			}
 		};
 
 		// Server-side apply with dry-run and force
-		let patch_params = PatchParams {
-			dry_run: true,
-			field_manager: Some("tanka".to_string()),
-			force: true,
-			..Default::default()
-		};
+		let api = resource.api(&self.client);
+		let patch_params = PatchParams::apply("tanka").dry_run().force();
 
 		let merged = api
-			.patch(name, &patch_params, &Patch::Apply(&manifest))
+			.patch(&id.name, &patch_params, &Patch::Apply(manifest))
 			.await
 			.map_err(|e| DiffError::DryRunPatch {
-				kind: gvk.kind.clone(),
-				name: name.to_string(),
+				kind: id.gvk.kind.clone(),
+				name: id.name.clone(),
 				source: Box::new(e),
 			})?;
 
-		self.compute_diff(gvk, name, namespace, &current, &merged)
-	}
-
-	/// Validate diff strategy: server-side validation + native diff.
-	///
-	/// 1. Server-side apply dry-run to validate the manifest
-	/// 2. Native diff to get the actual diff output (three-way merge semantics)
-	#[instrument(skip_all)]
-	async fn diff_validate(
-		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
-		manifest: &serde_json::Value,
-		discovered: &DiscoveredResource,
-	) -> Result<ResourceDiff, DiffError> {
-		let api = self.dynamic_api(&discovered.api_resource, namespace.as_deref());
-
-		// Step 1: Server-side apply with dry-run to validate the manifest
-		let apply_params = PatchParams {
-			dry_run: true,
-			field_manager: Some("tanka".to_string()),
-			force: true,
-			..Default::default()
-		};
-
-		api.patch(name, &apply_params, &Patch::Apply(manifest))
-			.await
-			.map_err(|e| DiffError::ServerValidation {
-				kind: gvk.kind.clone(),
-				name: name.to_string(),
-				source: Box::new(e),
-			})?;
-
-		// Step 2: Native diff to get the actual output (matches Tanka's behavior)
-		self.diff_native(gvk, name, namespace, manifest, discovered)
-			.await
+		self.compute_diff(id, &current, &merged)
 	}
 
 	/// Subset diff strategy: GET + compare only manifest fields.
 	#[instrument(skip_all)]
 	async fn diff_subset(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
+		resource: &ResolvedResource,
 		manifest: &serde_json::Value,
-		discovered: &DiscoveredResource,
 	) -> Result<ResourceDiff, DiffError> {
+		let id = &resource.id;
+		let gvk = &id.gvk;
+
 		// Get current state
-		let current = match self
-			.current_resource(gvk, name, namespace.as_deref(), discovered)
-			.await?
-		{
+		let current = match self.current_resource(resource).await? {
 			Some(obj) => obj,
 			None => {
 				let desired_yaml = self.manifest_to_redacted_yaml(manifest, gvk)?;
@@ -1442,14 +1268,12 @@ impl DiffEngine {
 					} else {
 						String::new()
 					};
-				return Ok(ResourceDiff {
-					gvk: gvk.clone(),
-					namespace,
-					name: name.to_string(),
-					status: DiffStatus::Added,
+				return Ok(ResourceDiff::new(
+					id,
+					DiffStatus::Added,
 					current_yaml,
 					desired_yaml,
-				});
+				));
 			}
 		};
 
@@ -1477,25 +1301,17 @@ impl DiffEngine {
 		} else {
 			DiffStatus::Modified
 		};
-		Ok(ResourceDiff {
-			gvk: gvk.clone(),
-			namespace,
-			name: name.to_string(),
-			status,
-			current_yaml,
-			desired_yaml,
-		})
+		Ok(ResourceDiff::new(id, status, current_yaml, desired_yaml))
 	}
 
 	/// Compute diff between current and merged states.
 	fn compute_diff(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<String>,
+		id: &ResourceId,
 		current: &DynamicObject,
 		merged: &DynamicObject,
 	) -> Result<ResourceDiff, DiffError> {
+		let gvk = &id.gvk;
 		// Convert objects to cleaned JSON
 		let current_json = self.object_to_cleaned_json(current)?;
 		let merged_json = self.object_to_cleaned_json(merged)?;
@@ -1519,49 +1335,30 @@ impl DiffEngine {
 		} else {
 			DiffStatus::Modified
 		};
-		Ok(ResourceDiff {
-			gvk: gvk.clone(),
-			namespace,
-			name: name.to_string(),
-			status,
-			current_yaml,
-			desired_yaml,
-		})
+		Ok(ResourceDiff::new(id, status, current_yaml, desired_yaml))
 	}
 
 	async fn current_resource(
 		&self,
-		gvk: &GroupVersionKind,
-		name: &str,
-		namespace: Option<&str>,
-		discovered: &DiscoveredResource,
+		resource: &ResolvedResource,
 	) -> Result<Option<DynamicObject>, DiffError> {
-		if let Some(live) = &self.live_resources {
-			let key = (gvk.clone(), namespace.map(str::to_owned), name.to_owned());
-			if let Some(object) = live.objects.get(&key) {
-				return Ok(object.clone());
-			}
+		let id = &resource.id;
+		if let Some(object) = self
+			.live_resources
+			.as_ref()
+			.and_then(|live| live.objects.get(id))
+		{
+			return Ok(object.clone());
 		}
-		self.dynamic_api(&discovered.api_resource, namespace)
-			.get_opt(name)
+		resource
+			.api(&self.client)
+			.get_opt(&id.name)
 			.await
 			.map_err(|error| DiffError::FetchResource {
-				kind: gvk.kind.clone(),
-				name: name.to_owned(),
+				kind: id.gvk.kind.clone(),
+				name: id.name.clone(),
 				source: Box::new(error),
 			})
-	}
-
-	/// Create a dynamic API for the given resource.
-	fn dynamic_api(
-		&self,
-		ar: &kube::discovery::ApiResource,
-		namespace: Option<&str>,
-	) -> Api<DynamicObject> {
-		match namespace {
-			Some(ns) => Api::namespaced_with(self.client.clone(), ns, ar),
-			None => Api::all_with(self.client.clone(), ar),
-		}
 	}
 
 	/// Check if a namespace exists.
@@ -1623,41 +1420,19 @@ impl DiffEngine {
 ///     Some("default")
 /// );
 /// ```
-fn normalize_manifest_namespace(
-	manifest: &serde_json::Value,
+fn normalize_manifest_namespace<'a>(
+	manifest: &'a serde_json::Value,
 	namespace: Option<&str>,
-) -> serde_json::Value {
-	let Some(ns) = namespace else {
-		return manifest.clone();
-	};
-
-	let mut normalized = manifest.clone();
-	if let serde_json::Value::Object(obj) = &mut normalized {
-		let metadata = obj
-			.entry("metadata")
-			.or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-		if let serde_json::Value::Object(meta) = metadata {
-			meta.entry("namespace")
-				.or_insert_with(|| serde_json::Value::String(ns.to_string()));
+) -> Cow<'a, serde_json::Value> {
+	match (namespace, manifest.pointer("/metadata/namespace")) {
+		(Some(namespace), None) => {
+			let mut normalized = manifest.clone();
+			// Resource identity already requires an object with metadata.name.
+			normalized["metadata"]["namespace"] = serde_json::Value::String(namespace.to_owned());
+			Cow::Owned(normalized)
 		}
+		_ => Cow::Borrowed(manifest),
 	}
-	normalized
-}
-
-/// Ensure metadata.annotations exists in the manifest.
-///
-/// kubectl's GetModifiedConfiguration ensures annotations is always present
-/// (even as an empty object) before sending patches. This matches that behavior.
-fn ensure_annotations(manifest: &serde_json::Value) -> serde_json::Value {
-	let mut manifest = manifest.clone();
-	if let serde_json::Value::Object(ref mut obj) = manifest {
-		if let Some(serde_json::Value::Object(ref mut metadata)) = obj.get_mut("metadata") {
-			metadata
-				.entry("annotations")
-				.or_insert(serde_json::json!({}));
-		}
-	}
-	manifest
 }
 
 /// Fields to strip from resources for diffs.
