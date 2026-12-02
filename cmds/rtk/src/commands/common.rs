@@ -148,10 +148,8 @@ pub struct JsonnetArgs {
 
 	/// Jsonnet VM max stack. Increase this if you get: max stack frames exceeded
 	///
-	/// Deliberately without a default. A default here would be passed on every
-	/// run and would always beat the depth a project's `tkrc.yaml` asks for,
-	/// which is the more general setting of the two. Left unset, the project's
-	/// depth applies, and failing that the same 500 tk uses.
+	/// Uses the project's configured limit or the interpreter's default when
+	/// omitted.
 	#[arg(long)]
 	pub max_stack: Option<usize>,
 

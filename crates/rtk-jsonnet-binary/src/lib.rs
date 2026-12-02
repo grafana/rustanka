@@ -38,6 +38,7 @@ pub enum Error {
 #[derive(Debug)]
 pub struct Evaluator {
 	executable: PathBuf,
+	flags: BTreeMap<String, String>,
 	import_paths: Vec<PathBuf>,
 	max_stack: Option<usize>,
 	external_code: BTreeMap<String, String>,
@@ -48,11 +49,18 @@ impl Evaluator {
 	pub fn new(executable: PathBuf, max_stack: Option<usize>) -> Self {
 		Self {
 			executable,
+			flags: BTreeMap::new(),
 			import_paths: Vec::new(),
 			max_stack,
 			external_code: BTreeMap::new(),
 			top_level_code: BTreeMap::new(),
 		}
+	}
+
+	/// Pass a long option by name or an option spelled with its leading dashes.
+	/// An empty value passes the option by itself.
+	pub fn with_flag(&mut self, name: &str, value: &str) {
+		self.flags.insert(name.into(), value.into());
 	}
 
 	pub fn with_import_paths(&mut self, paths: Vec<PathBuf>) {
@@ -85,12 +93,21 @@ impl Evaluator {
 
 	fn evaluate(self, input: &OsStr, snippet: bool) -> Result<Value, Error> {
 		let mut command = Command::new(&self.executable);
+		for (name, value) in self.flags {
+			if name.starts_with('-') {
+				command.arg(name);
+			} else {
+				command.arg(format!("--{name}"));
+			}
+			if !value.is_empty() {
+				command.arg(value);
+			}
+		}
 		// The Jsonnet CLI searches -J paths from right to left.
 		for path in self.import_paths.iter().rev() {
 			command.arg("-J").arg(path);
 		}
-		let max_stack = self.max_stack.unwrap_or(500);
-		if max_stack > 0 {
+		if let Some(max_stack) = self.max_stack.filter(|&depth| depth > 0) {
 			command.arg("--max-stack").arg(max_stack.to_string());
 		}
 		for (key, value) in self.external_code {

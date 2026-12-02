@@ -319,20 +319,14 @@ impl Evaluator {
 		}
 	}
 
-	fn selected_implementation(&self) -> JsonnetImplementation {
+	fn selected_implementation(&self) -> Option<&JsonentImplementationOrConfig> {
 		if let Some(implementation) = &self.options.rc.spec.jsonnet_implementation {
-			return implementation.implementation().clone();
+			return Some(implementation);
 		}
-		if let Some(implementation) = self
-			.environment
+		self.environment
 			.as_ref()
 			.and_then(|spec| spec.export_jsonnet_implementation.as_ref())
-			.map(JsonentImplementationOrConfig::implementation)
-			.filter(|implementation| !matches!(implementation, JsonnetImplementation::GoJsonnet))
-		{
-			return implementation.clone();
-		}
-		JsonnetImplementation::default()
+			.filter(|configured| configured.implementation() != &JsonnetImplementation::GoJsonnet)
 	}
 
 	fn implementation_evaluator(&mut self) -> Result<&mut ImplementationEvaluator, Error> {
@@ -343,7 +337,11 @@ impl Evaluator {
 	}
 
 	fn populate_evaluator(&mut self) -> Result<&mut ImplementationEvaluator, Error> {
-		let requested = self.selected_implementation();
+		let configured = self.selected_implementation();
+		let requested = configured
+			.map(JsonentImplementationOrConfig::implementation)
+			.cloned()
+			.unwrap_or_default();
 		let emulate_binary = matches!(requested, JsonnetImplementation::Binary(_))
 			&& requested.emulates_jrsonnet()
 			&& self
@@ -355,9 +353,18 @@ impl Evaluator {
 		let implementation = match requested {
 			JsonnetImplementation::Binary(_) if emulate_binary => JsonnetImplementation::Jrsonnet,
 			JsonnetImplementation::Binary(executable) => {
-				return Ok(self.evaluator.insert(ImplementationEvaluator::Binary(
-					BinaryEvaluator::new(executable, self.options.rc.spec.max_stack_depth),
-				)));
+				let mut evaluator =
+					BinaryEvaluator::new(executable, self.options.rc.spec.max_stack_depth);
+				if let Some(JsonentImplementationOrConfig::JsonnetImplementationConfig(config)) =
+					configured
+				{
+					for (flag, value) in &config.flags.0 {
+						evaluator.with_flag(flag, value);
+					}
+				}
+				return Ok(self
+					.evaluator
+					.insert(ImplementationEvaluator::Binary(evaluator)));
 			}
 			implementation => implementation,
 		};
@@ -1231,8 +1238,8 @@ pub struct Options {
 	/// How deep evaluation may recurse before it is called a runaway.
 	///
 	/// Overrides whatever the project's configuration asks for, being the more
-	/// direct request of the two. Left unset, the configured depth applies, and
-	/// failing that a default matching tk's.
+	/// direct request of the two. Without either setting, the selected backend
+	/// uses its own default.
 	pub max_stack: Option<usize>,
 }
 

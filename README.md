@@ -135,6 +135,22 @@ choice takes precedence over the project choice, which takes precedence over
 the environment choice. External interpreters use the Jsonnet CLI and return
 JSON. Tanka's native functions are unavailable in those subprocesses.
 
+Use the `type` and `flags` form to pass extra options to the selected executable.
+
+```yaml
+spec:
+  jsonnetImplementation:
+    type: binary:jsonnet
+    flags:
+      max-trace: "10"
+```
+
+A bare key such as `max-trace` becomes `--max-trace`. Keys that already start
+with a dash are passed as written. A nonempty string value becomes one argument
+after its flag. Use an empty string for a switch that takes no value. The
+executable uses its own stack limit unless `--max-stack` or `maxStackDepth`
+sets one.
+
 Rustanka uses its embedded interpreter by default for binary paths that end in
 `jrsonnet`. To run the named executable, set this in the project's `tkrc.yaml`.
 

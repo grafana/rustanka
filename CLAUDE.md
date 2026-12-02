@@ -368,8 +368,9 @@ Only `spec` is read, so `apiVersion`, `kind` and `metadata` may be omitted —
 deserializing `Rc` directly demanded a `metadata` it has no use for. And
 `--max-stack` lost its default of 500: a default was passed on every run and so
 always beat the depth a project asked for, which is why `maxStackDepth` could
-never take effect. Unset, the project's depth applies; failing that, the same 500
-tk uses.
+never take effect. An omitted flag uses the project's depth when configured.
+Otherwise, the embedded evaluator defaults to 500 and external interpreters use
+their own defaults.
 
 ## Performance and Memory
 
