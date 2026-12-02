@@ -30,7 +30,6 @@ use std::{
 	any::Any,
 	cell::{RefCell, RefMut},
 	clone::Clone,
-	collections::hash_map::Entry,
 	fmt::{self, Debug},
 	marker::PhantomData,
 	rc::Rc,
@@ -41,6 +40,7 @@ pub use dynamic::*;
 pub use error::{Error, ErrorKind::*, Result, ResultExt, StackTraceElement};
 pub use evaluate::ensure_sufficient_stack;
 use function::CallLocation;
+use hashbrown::hash_map::Entry;
 pub use import::*;
 use jrsonnet_gcmodule::{Cc, Trace, cc_dyn};
 pub use jrsonnet_interner::{IBytes, IStr};
@@ -58,14 +58,13 @@ compile_error!("at least one of `ir-parser` or `peg-parser` features must be ena
 pub use error::SyntaxError;
 pub use obj::*;
 pub use rustc_hash;
-use rustc_hash::FxHashMap;
 use stack::check_depth;
 pub use tla::apply_tla;
 pub use val::{Thunk, Val};
 
 pub mod analyze;
 use self::analyze::{LExpr, LocalId, analyze_root};
-use crate::gc::WithCapacityExt as _;
+use crate::gc::EvalMap;
 
 #[allow(clippy::needless_return)]
 pub(crate) fn parse_jsonnet(code: &str, source: Source) -> Result<Expr, SyntaxError> {
@@ -305,8 +304,12 @@ impl FileData {
 
 #[derive(Trace)]
 pub struct EvaluationStateInternals {
+	// Manages raw storage, not the values in it. Each arena-backed payload retains its own handle.
+	#[cfg(feature = "scoped-arena")]
+	#[trace(skip)]
+	lazy_allocator: Option<rtk_arena_allocator::SharedArenaAlloc>,
 	/// Internal state
-	file_cache: RefCell<FxHashMap<SourcePath, FileData>>,
+	file_cache: RefCell<EvalMap<SourcePath, FileData>>,
 	prepared_import_cache: Option<PreparedImportCache>,
 	/// Context initializer, which will be used for imports and everything
 	/// [`NoopContextInitializer`] is used by default, most likely you want to have `jrsonnet-stdlib`
@@ -315,12 +318,24 @@ pub struct EvaluationStateInternals {
 	import_resolver: Rc<dyn ImportResolver>,
 }
 
+impl EvaluationStateInternals {
+	// State-owned tables may be created before enter(), or while another state is active.
+	fn empty_map<K, V>(
+		#[cfg(feature = "scoped-arena")] allocator: Option<rtk_arena_allocator::SharedArenaAlloc>,
+	) -> EvalMap<K, V> {
+		#[cfg(feature = "scoped-arena")]
+		return EvalMap::new_in(gc::payload::PayloadAlloc(allocator));
+		#[cfg(not(feature = "scoped-arena"))]
+		EvalMap::default()
+	}
+}
+
 /// Maintains stack trace and import resolution
 #[derive(Clone, Trace)]
 pub struct State(Cc<EvaluationStateInternals>);
 
 thread_local! {
-	pub static DEFAULT_STATE: State = State::builder().build();
+	pub static DEFAULT_STATE: State = State::builder().build_inner(false);
 	pub static STATE: RefCell<Option<State>> = const {RefCell::new(None)};
 }
 pub struct StateEnterGuard(PhantomData<()>);
@@ -328,6 +343,19 @@ impl Drop for StateEnterGuard {
 	fn drop(&mut self) {
 		STATE.with_borrow_mut(|v| *v = None);
 	}
+}
+
+#[cfg(feature = "scoped-arena")]
+fn with_lazy_allocator<R>(
+	f: impl FnOnce(Option<&rtk_arena_allocator::SharedArenaAlloc>) -> R,
+) -> R {
+	// TLS selects storage only at construction. Releasing a box never consults TLS.
+	// Release the slot borrow before constructing user-defined thunks or GC nodes.
+	let alloc = STATE
+		.try_with(|s| s.try_borrow().ok()?.as_ref()?.0.lazy_allocator.clone())
+		.ok()
+		.flatten();
+	f(alloc.as_ref())
 }
 
 pub fn with_state<V>(v: impl FnOnce(State) -> V) -> V {
@@ -339,7 +367,33 @@ pub fn with_state<V>(v: impl FnOnce(State) -> V) -> V {
 	}
 }
 
+#[cfg(feature = "scoped-arena")]
+pub use rtk_arena_allocator::ArenaProbe;
+
 impl State {
+	/// Observe whether the evaluation arena has initialized its heap without keeping the arena alive.
+	#[cfg(feature = "scoped-arena")]
+	pub fn arena_probe(&self) -> Option<ArenaProbe> {
+		self.0.lazy_allocator.as_ref().map(|alloc| alloc.probe())
+	}
+
+	/// Enter this state, borrowing the existing scope on same-state re-entry.
+	/// Panics if a different state is active on this thread.
+	pub fn enter_or_reuse(&self) -> Option<StateEnterGuard> {
+		STATE.with_borrow_mut(|active| {
+			if let Some(active) = active {
+				assert!(
+					Cc::ptr_eq(&self.0, &active.0),
+					"a different jrsonnet state is active"
+				);
+				None
+			} else {
+				*active = Some(self.clone());
+				Some(StateEnterGuard(PhantomData))
+			}
+		})
+	}
+
 	pub fn enter(&self) -> StateEnterGuard {
 		self.try_enter().expect("entered state already exists")
 	}
@@ -557,7 +611,7 @@ impl State {
 
 /// Internals
 impl State {
-	fn file_cache(&self) -> RefMut<'_, FxHashMap<SourcePath, FileData>> {
+	fn file_cache(&self) -> RefMut<'_, EvalMap<SourcePath, FileData>> {
 		self.0.file_cache.borrow_mut()
 	}
 
@@ -724,9 +778,20 @@ impl StateBuilder {
 			.insert(CcContextInitializer::new(context_initializer));
 		self
 	}
-	pub fn build(mut self) -> State {
+	pub fn build(self) -> State {
+		self.build_inner(true)
+	}
+	fn build_inner(mut self, _evaluation_local: bool) -> State {
+		#[cfg(feature = "scoped-arena")]
+		let lazy_allocator = _evaluation_local.then(rtk_arena_allocator::SharedArenaAlloc::new);
+		let file_cache = EvaluationStateInternals::empty_map(
+			#[cfg(feature = "scoped-arena")]
+			lazy_allocator.clone(),
+		);
 		State(Cc::new(EvaluationStateInternals {
-			file_cache: RefCell::new(FxHashMap::new()),
+			#[cfg(feature = "scoped-arena")]
+			lazy_allocator,
+			file_cache: RefCell::new(file_cache),
 			prepared_import_cache: self.prepared_import_cache.take(),
 			context_initializer: self
 				.context_initializer

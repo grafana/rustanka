@@ -2,10 +2,9 @@ use std::rc::Rc;
 
 use jrsonnet_gcmodule::{Acyclic, Trace};
 use jrsonnet_ir::{IStr, function::FunctionSignature};
-use rustc_hash::FxHashSet;
 
 use super::{CallLocation, FuncVal};
-use crate::{Result, Thunk, Val, bail, error::ErrorKind::*};
+use crate::{Result, Thunk, Val, bail, error::ErrorKind::*, gc::EvalSet};
 
 #[derive(Debug, Trace, Clone)]
 pub struct PreparedFuncVal {
@@ -92,7 +91,8 @@ pub fn prepare_call(
 	};
 
 	// FIXME: bitmask
-	let mut passed: FxHashSet<usize> = (0..unnamed).collect();
+	let mut passed = EvalSet::with_capacity(params.len().min(unnamed + named.len()));
+	passed.extend(0..unnamed);
 
 	for (input_id, name) in named.iter().enumerate() {
 		// FIXME: O(n) for arg existence check

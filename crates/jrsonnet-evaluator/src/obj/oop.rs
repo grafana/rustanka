@@ -1,24 +1,19 @@
-use std::{
-	cell::{Cell, RefCell},
-	fmt, mem,
-	ops::ControlFlow,
-};
+use std::{fmt, mem, ops::ControlFlow};
 
-use jrsonnet_gcmodule::{Cc, Trace};
+use jrsonnet_gcmodule::Trace;
 use jrsonnet_ir::IStr;
-use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
 	CcObjectAssertion, CcObjectCore, EnumFields, EnumFieldsHandler, FieldVisibility, GetFor,
-	HasFieldIncludeHidden, LayeredCores, ObjMember, ObjMemberBuilder, ObjValue, ObjValueInner,
-	ObjectAssertion, ObjectCore, OmitFieldsCore, SupThis,
+	HasFieldIncludeHidden, LayeredCores, ObjMember, ObjMemberBuilder, ObjValue, ObjectAssertion,
+	ObjectCore, OmitFieldsCore, SupThis,
 	ordering::{FieldIndex, SuperDepth},
 };
 use crate::{
 	CcUnbound, MaybeUnbound, Result, Thunk, Unbound, Val, bail,
 	error::ErrorKind::*,
 	function::{CallLocation, FuncVal},
-	gc::WithCapacityExt as _,
+	gc::EvalMap,
 	in_frame,
 };
 
@@ -27,7 +22,7 @@ use crate::{
 #[trace(tracking(force))]
 pub struct OopObject {
 	assertion: Option<CcObjectAssertion>,
-	this_entries: FxHashMap<IStr, (ObjMember, FieldIndex)>,
+	this_entries: EvalMap<IStr, (ObjMember, FieldIndex)>,
 }
 impl fmt::Debug for OopObject {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -42,8 +37,8 @@ impl OopObject {
 	}
 }
 impl OopObject {
-	pub fn new(
-		this_entries: FxHashMap<IStr, (ObjMember, FieldIndex)>,
+	fn new(
+		this_entries: EvalMap<IStr, (ObjMember, FieldIndex)>,
 		assertion: Option<CcObjectAssertion>,
 	) -> Self {
 		Self {
@@ -137,7 +132,7 @@ impl ObjValueBuilder {
 			base: None,
 			sup: Vec::new(),
 			has_assertions: false,
-			new: OopObject::new(FxHashMap::with_capacity(capacity), None),
+			new: OopObject::new(EvalMap::with_capacity(capacity), None),
 			next_field_index: FieldIndex::default(),
 		}
 	}
@@ -195,11 +190,13 @@ impl ObjValueBuilder {
 		self.next_field_index = FieldIndex::default();
 	}
 
-	pub fn with_fields_omitted(&mut self, omit: FxHashSet<IStr>) {
+	pub fn with_fields_omitted(&mut self, omit: impl IntoIterator<Item = IStr>) {
 		self.commit();
 		let prev_layers = self.base.as_ref().map_or(0, LayeredCores::len) + self.sup.len();
-		self.sup
-			.push(CcObjectCore::new(OmitFieldsCore { omit, prev_layers }));
+		self.sup.push(CcObjectCore::new(OmitFieldsCore {
+			omit: omit.into_iter().collect(),
+			prev_layers,
+		}));
 	}
 
 	pub fn build(mut self) -> ObjValue {
@@ -210,13 +207,7 @@ impl ObjValueBuilder {
 			None if self.sup.is_empty() => return ObjValue::empty(),
 			None => LayeredCores::new(self.sup),
 		};
-		let has_assertions = self.has_assertions;
-		ObjValue(Cc::new(ObjValueInner {
-			cores,
-			assertions_ran: Cell::new(!has_assertions),
-			has_assertions,
-			value_cache: RefCell::default(),
-		}))
+		ObjValue::from_cores(cores, self.has_assertions)
 	}
 }
 impl Default for ObjValueBuilder {
@@ -230,14 +221,12 @@ impl ObjMemberBuilder<ValueBuilder<'_>> {
 	/// Inserts value, replacing if it is already defined
 	pub fn value(self, value: impl Into<Val>) {
 		let (receiver, name, idx, member) = self.build_member(MaybeUnbound::Const(value.into()));
-		let entry = receiver.0.new.this_entries.entry(name);
-		entry.insert_entry((member, idx));
+		receiver.0.new.this_entries.insert(name, (member, idx));
 	}
 	/// Inserts thunk, replacing if it is already defined
 	pub fn thunk(self, value: impl Into<Thunk<Val>>) {
 		let (receiver, name, idx, member) = self.build_member(MaybeUnbound::Bound(value.into()));
-		let entry = receiver.0.new.this_entries.entry(name);
-		entry.insert_entry((member, idx));
+		receiver.0.new.this_entries.insert(name, (member, idx));
 	}
 
 	/// Tries to insert value, returns an error if it was already defined
