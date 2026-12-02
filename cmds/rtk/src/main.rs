@@ -67,6 +67,9 @@ enum Commands {
 	/// Create the directory structure
 	Init(commands::init::InitArgs),
 
+	/// Manage Jsonnet dependencies
+	Bundler(commands::bundler::BundlerArgs),
+
 	/// Handy utilities for working with jsonnet
 	Tool(commands::tool::ToolArgs),
 
@@ -122,6 +125,7 @@ fn run(cli: Cli) -> Result<i32> {
 		)
 		.map(|_| 0),
 		Commands::Init(args) => commands::init::run(args, stdout).map(|_| 0),
+		Commands::Bundler(args) => commands::bundler::run(args).map(|_| 0),
 		Commands::Tool(args) => {
 			if commands::tool::run(args, stdout)? {
 				return Ok(commands::tool::imports::EXIT_CODE_REBUILD_REQUIRED);
