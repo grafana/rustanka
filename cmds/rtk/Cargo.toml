@@ -44,6 +44,9 @@ rtk-environments.workspace = true
 rtk-jsonnet.workspace = true
 rtk-spec.workspace = true
 
+# `fmt`, formatting as go-jsonnet does
+rtk-jsonnet-fmt.workspace = true
+
 # Telemetry
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "json"] }

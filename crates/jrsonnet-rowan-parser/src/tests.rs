@@ -302,3 +302,13 @@ fn unary_plus_number() {
 fn unary_plus_object() {
 	expect_no_errors("{ foo:: +{ bar: 1 } }");
 }
+
+// Input that ends where a token is still required used to trip the parser's
+// "already at end" assertion instead of being reported.
+#[test]
+fn truncated_input_is_an_error() {
+	for src in ["{", "{a", "{ a: 1, // c }", "import", "local x = import"] {
+		let (_, errors) = crate::parse(src);
+		assert!(!errors.is_empty(), "expected parse errors for {src:?}");
+	}
+}
