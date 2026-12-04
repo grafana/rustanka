@@ -5,13 +5,19 @@
 //! which reproduces go-jsonnet's formatter.
 
 use std::{
+	borrow::Cow,
+	collections::HashMap,
 	fs,
 	io::{Read, Write},
+	path::{Path, PathBuf},
 };
 
-use anyhow::{anyhow, bail, Context, Result};
-use clap::Args;
+use anyhow::{anyhow, Context, Result};
+use clap::{builder::PossibleValuesParser, builder::TypedValueParser as _, Args};
 use regex::Regex;
+use rtk_jsonnet::jpath::JPath;
+use rtk_jsonnet_fmt::Quirks;
+use rtk_spec::canonical::{FmtQuirks, Rc};
 use walkdir::WalkDir;
 
 /// Exit code when `--test` finds files that are not formatted, as tk's
@@ -39,12 +45,19 @@ pub struct FmtArgs {
 	/// Print each checked file
 	#[arg(short = 'v', long)]
 	pub verbose: bool,
+
+	/// Whose reading of Jsonnet to follow where go-jsonnet and jrsonnet
+	/// disagree, overriding each project's `spec.fmt.quirks` [default: go]
+	#[arg(long, value_parser = PossibleValuesParser::new(Quirks::NAMES).map(|s| s.parse::<Quirks>().expect("a possible value")))]
+	pub quirks: Option<Quirks>,
 }
 
 /// Run the fmt command, returning the exit code.
 pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
+	let mut quirks = ProjectQuirks::new(args.quirks);
 	if args.paths == ["-"] {
-		return format_stdin(args.test, writer);
+		let quirks = quirks.for_directory(Path::new("."))?;
+		return format_stdin(args.test, quirks, writer);
 	}
 
 	let excludes = args
@@ -60,7 +73,8 @@ pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 	let mut changed = Vec::new();
 	for path in &paths {
 		let content = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-		let formatted = format(path, &content)?;
+		let quirks = quirks.for_file(Path::new(path))?;
+		let formatted = format(path, &content, quirks)?;
 		let is_changed = content != formatted;
 		if args.verbose {
 			writeln!(writer, "{} {path}", if is_changed { "fmt" } else { "ok " })?;
@@ -98,10 +112,10 @@ pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 	Ok(0)
 }
 
-fn format_stdin<W: Write>(test: bool, mut writer: W) -> Result<i32> {
+fn format_stdin<W: Write>(test: bool, quirks: Quirks, mut writer: W) -> Result<i32> {
 	let mut content = String::new();
 	std::io::stdin().read_to_string(&mut content)?;
-	let formatted = format("<stdin>", &content)?;
+	let formatted = format("<stdin>", &content, quirks)?;
 	write!(writer, "{formatted}")?;
 	writer.flush()?;
 	Ok(if test && content != formatted {
@@ -111,8 +125,67 @@ fn format_stdin<W: Write>(test: bool, mut writer: W) -> Result<i32> {
 	})
 }
 
-fn format(name: &str, content: &str) -> Result<String> {
-	rtk_jsonnet_fmt::format(content).map_err(|e| anyhow!("{}", e.display(name, content)))
+fn format(name: &str, content: &str, quirks: Quirks) -> Result<String> {
+	rtk_jsonnet_fmt::format(content, quirks).map_err(|e| anyhow!("{}", e.display(name, content)))
+}
+
+/// The quirks each file is formatted with: the command line's if it named
+/// any, otherwise those of the `tkrc.yaml` of the project the file belongs to.
+/// tk reads no `tkrc.yaml`, so a file in no project, or in one without one, is
+/// formatted as tk would.
+struct ProjectQuirks {
+	requested: Option<Quirks>,
+	by_directory: HashMap<PathBuf, Quirks>,
+	by_rc: HashMap<PathBuf, Quirks>,
+}
+
+impl ProjectQuirks {
+	fn new(requested: Option<Quirks>) -> Self {
+		Self {
+			requested,
+			by_directory: HashMap::new(),
+			by_rc: HashMap::new(),
+		}
+	}
+
+	fn for_file(&mut self, path: &Path) -> Result<Quirks> {
+		match path.parent() {
+			Some(parent) if !parent.as_os_str().is_empty() => self.for_directory(parent),
+			_ => self.for_directory(Path::new(".")),
+		}
+	}
+
+	fn for_directory(&mut self, directory: &Path) -> Result<Quirks> {
+		if let Some(requested) = self.requested {
+			return Ok(requested);
+		}
+		if let Some(&quirks) = self.by_directory.get(directory) {
+			return Ok(quirks);
+		}
+		let quirks = match JPath::project_rc(directory)
+			.with_context(|| format!("finding the project of {}", directory.display()))?
+		{
+			Some(rc) => self.for_rc(rc)?,
+			None => Quirks::default(),
+		};
+		self.by_directory.insert(directory.to_owned(), quirks);
+		Ok(quirks)
+	}
+
+	fn for_rc(&mut self, rc: PathBuf) -> Result<Quirks> {
+		if let Some(&quirks) = self.by_rc.get(&rc) {
+			return Ok(quirks);
+		}
+		let spec = Rc::load(&rc)
+			.with_context(|| format!("reading {}", rc.display()))?
+			.spec;
+		let quirks = match spec.fmt.and_then(|fmt| fmt.quirks) {
+			None | Some(FmtQuirks::Go) => Quirks::Go,
+			Some(FmtQuirks::Jrsonnet) => Quirks::Jrsonnet,
+		};
+		self.by_rc.insert(rc, quirks);
+		Ok(quirks)
+	}
 }
 
 /// tk's `jsonnet.FindFiles`: a file is taken as named, whatever it is called;
@@ -135,7 +208,8 @@ fn find_files(target: &str, excludes: &[Exclude]) -> Result<Vec<String>> {
 			.strip_prefix(target)
 			.unwrap_or(entry.path())
 			.to_string_lossy();
-		let path = clean(&format!("{target}/{relative}"));
+		let joined = format!("{target}/{relative}");
+		let path = clean(&joined);
 		if excludes.iter().any(|e| e.matches(&path)) {
 			continue;
 		}
@@ -144,16 +218,36 @@ fn find_files(target: &str, excludes: &[Exclude]) -> Result<Vec<String>> {
 			name.rfind('.').map(|i| &name[i..]),
 			Some(".jsonnet" | ".libsonnet")
 		) {
-			files.push(path);
+			files.push(match path {
+				Cow::Borrowed(_) => joined,
+				Cow::Owned(path) => path,
+			});
 		}
 	}
 	Ok(files)
 }
 
 /// Go's `filepath.Clean`, which is how `filepath.WalkDir` spells the paths it
-/// visits below the root.
-fn clean(path: &str) -> String {
+/// visits below the root. A path that is already clean is returned as it is.
+fn clean(path: &str) -> Cow<'_, str> {
 	let rooted = path.starts_with('/');
+	let segments = if rooted { &path[1..] } else { path };
+	let mut parents = !rooted;
+	let is_clean = path == "/"
+		|| path == "."
+		|| (!segments.is_empty()
+			&& segments.split('/').all(|part| match part {
+				"" | "." => false,
+				".." => parents,
+				_ => {
+					parents = false;
+					true
+				}
+			}));
+	if is_clean {
+		return Cow::Borrowed(path);
+	}
+
 	let mut parts: Vec<&str> = Vec::new();
 	for part in path.split('/') {
 		match part {
@@ -166,70 +260,228 @@ fn clean(path: &str) -> String {
 		}
 	}
 	let joined = parts.join("/");
-	match (rooted, joined.is_empty()) {
+	Cow::Owned(match (rooted, joined.is_empty()) {
 		(true, _) => format!("/{joined}"),
 		(false, true) => ".".to_owned(),
 		(false, false) => joined,
-	}
+	})
 }
 
-/// An exclusion glob, matched as `github.com/gobwas/glob` matches one compiled
-/// without separators: `*` and `**` both match anything at all, `/` included.
-struct Exclude(Regex);
+/// An exclusion glob, matched as `github.com/gobwas/glob` v0.2.3 matches one
+/// compiled without separators: `*` and `**` both match anything at all, `/`
+/// included.
+///
+/// The syntax is a port of gobwas's lexer and parser, quirks included, so the
+/// same patterns are refused with the same messages:
+///
+/// - `\` escapes the next character, inside a class too; a trailing one is
+///   dropped.
+/// - A class is `[`, an optional `!` (`^` is a literal), then *either* one
+///   range `a-z` *or* a list of characters in which `-` is a literal.
+/// - An unclosed `{` is closed at the end of the pattern, and `}` and `,` are
+///   literals outside braces.
+/// - A NUL ends the pattern, being gobwas's end-of-input marker.
+///
+/// Of gobwas's matcher bugs, only the one a real exclude can run into is
+/// reproduced: text, a `*`, then text is checked as a prefix and a suffix that
+/// may overlap, so `env/*/main.jsonnet` excludes `env/main.jsonnet`. The
+/// others are left alone — a lone `?` matching the empty string, byte and
+/// character confusion in fixed-length patterns over non-ASCII text, a `*`
+/// before an empty alternative never matching, and a panic on some patterns
+/// ending in `{`.
+enum Exclude<'a> {
+	/// A pattern without wildcards, matched by equality.
+	Literal(Cow<'a, str>),
+	/// gobwas's `PrefixSuffix`.
+	PrefixSuffix(Cow<'a, str>, Cow<'a, str>),
+	Pattern(Regex),
+}
 
-impl Exclude {
-	fn compile(pattern: &str) -> Result<Self> {
-		let mut regex = String::from("(?s)^");
-		let mut chars = pattern.chars().peekable();
-		let mut braces = 0;
-		while let Some(c) = chars.next() {
-			match c {
-				'*' => regex.push_str(".*"),
-				'?' => regex.push('.'),
-				'\\' => {
-					let escaped = chars
-						.next()
-						.ok_or_else(|| anyhow!("unexpected end of glob {pattern:?}"))?;
-					regex.push_str(&regex::escape(&escaped.to_string()));
+impl<'a> Exclude<'a> {
+	fn compile(pattern: &'a str) -> Result<Self> {
+		let pattern = pattern.split('\0').next().unwrap_or_default();
+		match Glob::stars(pattern) {
+			Some(None) => return Ok(Self::Literal(Glob::unescape(pattern))),
+			Some(Some((start, end))) => {
+				let prefix = Glob::unescape(&pattern[..start]);
+				let suffix = Glob::unescape(&pattern[end..]);
+				if !prefix.is_empty() && !suffix.is_empty() {
+					return Ok(Self::PrefixSuffix(prefix, suffix));
 				}
-				'[' => {
-					regex.push('[');
-					if chars.next_if_eq(&'!').is_some() {
-						regex.push('^');
-					}
-					loop {
-						match chars.next() {
-							Some(']') => break,
-							Some('-') => regex.push('-'),
-							Some(c) => regex.push_str(&regex::escape(&c.to_string())),
-							None => bail!("unclosed character class in glob {pattern:?}"),
-						}
-					}
-					regex.push(']');
-				}
-				'{' => {
-					braces += 1;
-					regex.push_str("(?:");
-				}
-				'}' if braces > 0 => {
-					braces -= 1;
-					regex.push(')');
-				}
-				',' if braces > 0 => regex.push('|'),
-				c => regex.push_str(&regex::escape(&c.to_string())),
 			}
+			None => {}
 		}
-		if braces > 0 {
-			bail!("unclosed alternatives in glob {pattern:?}");
-		}
-		regex.push('$');
-		Ok(Self(
+		let regex = Glob::new(pattern)
+			.into_regex()
+			.map_err(|e| anyhow!("{e}"))?;
+		Ok(Self::Pattern(
 			Regex::new(&regex).with_context(|| format!("compiling glob {pattern:?}"))?,
 		))
 	}
 
 	fn matches(&self, path: &str) -> bool {
-		self.0.is_match(path)
+		match self {
+			Self::Literal(literal) => literal == path,
+			Self::PrefixSuffix(prefix, suffix) => {
+				path.starts_with(&**prefix) && path.ends_with(&**suffix)
+			}
+			Self::Pattern(regex) => regex.is_match(path),
+		}
+	}
+}
+
+/// gobwas's lexer, emitting a regular expression as it goes rather than
+/// tokens, since nothing it accepts needs looking back at.
+struct Glob<'a> {
+	chars: std::iter::Peekable<std::str::Chars<'a>>,
+	regex: String,
+	/// How many `{` are open.
+	terms: usize,
+}
+
+impl<'a> Glob<'a> {
+	fn new(pattern: &'a str) -> Self {
+		Self {
+			chars: pattern.chars().peekable(),
+			regex: String::with_capacity(pattern.len() * 2 + 8),
+			terms: 0,
+		}
+	}
+
+	/// For a pattern whose only wildcards are `*`: where its one run of them
+	/// is, if it has exactly one. `None` for any other pattern.
+	fn stars(pattern: &str) -> Option<Option<(usize, usize)>> {
+		let mut run = None;
+		let mut escaped = false;
+		for (i, c) in pattern.char_indices() {
+			if escaped {
+				escaped = false;
+				continue;
+			}
+			match (c, run) {
+				('\\', _) => escaped = true,
+				('?' | '[' | '{', _) => return None,
+				('*', None) => run = Some((i, i + 1)),
+				('*', Some((start, end))) if end == i => run = Some((start, i + 1)),
+				('*', Some(_)) => return None,
+				_ => {}
+			}
+		}
+		Some(run)
+	}
+
+	/// A pattern without wildcards: escapes dropped, and borrowed when there
+	/// are none.
+	fn unescape(pattern: &str) -> Cow<'_, str> {
+		if !pattern.contains('\\') {
+			return Cow::Borrowed(pattern);
+		}
+		let mut literal = String::with_capacity(pattern.len());
+		let mut chars = pattern.chars();
+		while let Some(c) = chars.next() {
+			match c {
+				'\\' => literal.extend(chars.next()),
+				c => literal.push(c),
+			}
+		}
+		Cow::Owned(literal)
+	}
+
+	fn into_regex(mut self) -> Result<String, String> {
+		self.regex.push_str("(?s)^");
+		while let Some(c) = self.chars.next() {
+			match c {
+				'{' => {
+					self.terms += 1;
+					self.regex.push_str("(?:");
+				}
+				',' if self.terms > 0 => self.regex.push('|'),
+				'}' if self.terms > 0 => {
+					self.terms -= 1;
+					self.regex.push(')');
+				}
+				'[' => self.class()?,
+				'?' => self.regex.push('.'),
+				'*' => {
+					// `**` is `*` without separators.
+					self.chars.next_if_eq(&'*');
+					self.regex.push_str(".*");
+				}
+				'\\' => {
+					if let Some(c) = self.chars.next() {
+						self.push_literal(c);
+					}
+				}
+				c => self.push_literal(c),
+			}
+		}
+		for _ in 0..self.terms {
+			self.regex.push(')');
+		}
+		self.regex.push('$');
+		Ok(self.regex)
+	}
+
+	/// After a `[`: gobwas's `fetchRange` and the parser's checks on what it
+	/// produced.
+	fn class(&mut self) -> Result<(), String> {
+		const END: &str = "unexpected end of input";
+		self.regex.push('[');
+		if self.chars.next_if_eq(&'!').is_some() {
+			self.regex.push('^');
+		}
+		let first = self.chars.next().ok_or(END)?;
+		if self.chars.next_if_eq(&'-').is_some() {
+			// A range takes its bounds as written, escapes and all.
+			let hi = self.chars.next().ok_or(END)?;
+			match self.chars.next() {
+				None => return Err(END.to_owned()),
+				Some(']') => {}
+				Some(_) => return Err("expected close range character".to_owned()),
+			}
+			if hi < first {
+				return Err(format!(
+					"hi character '{hi}' should be greater than lo '{first}'"
+				));
+			}
+			self.push_literal(first);
+			self.regex.push('-');
+			self.push_literal(hi);
+			self.regex.push(']');
+			return Ok(());
+		}
+
+		let mut c = Some(first);
+		let mut empty = true;
+		loop {
+			match c {
+				None => return Err(END.to_owned()),
+				Some(']') => break,
+				Some('\\') => {
+					// An escaped end of input ends the list without closing it.
+					let escaped = self.chars.next().ok_or(END)?;
+					self.push_literal(escaped);
+				}
+				Some(c) => self.push_literal(c),
+			}
+			empty = false;
+			c = self.chars.next();
+		}
+		if empty {
+			return Err("could not parse range".to_owned());
+		}
+		self.regex.push(']');
+		Ok(())
+	}
+
+	/// `c` as itself, in a class or out of one. Any ASCII punctuation may be
+	/// escaped, which also keeps `&&`, `--` and `~~` from meaning set
+	/// operations inside a class.
+	fn push_literal(&mut self, c: char) {
+		if c.is_ascii_punctuation() && !matches!(c, '<' | '>') {
+			self.regex.push('\\');
+		}
+		self.regex.push(c);
 	}
 }
 
@@ -254,16 +506,65 @@ mod tests {
 		assert!(!excluded("vendored/a.libsonnet"));
 	}
 
+	/// Each expectation is what gobwas v0.2.3 answers.
+	#[rstest::rstest]
+	#[case::alternatives("{a,b}/*.jsonnet", "b/x/y.jsonnet", true)]
+	#[case::negated_list("[!a]?.libsonnet", "bc.libsonnet", true)]
+	#[case::negated_list_excludes("[!a]?.libsonnet", "ac.libsonnet", false)]
+	#[case::range("[a-c]", "b", true)]
+	#[case::caret_is_literal("[^^]", "^", true)]
+	#[case::caret_does_not_negate("[^a]", "b", false)]
+	#[case::dash_in_list_is_literal("d[ab-c]", "d-", true)]
+	#[case::escaped_close("[\\]]", "]", true)]
+	#[case::close_as_range_low("[]-a]", "_", true)]
+	#[case::escaped_star(r"\*", "*", true)]
+	#[case::escaped_star_is_literal(r"\*", "a", false)]
+	#[case::unclosed_brace("d{a", "da", true)]
+	#[case::unclosed_brace_alternative("d{a,b", "db", true)]
+	#[case::stray_close_brace("da}", "da}", true)]
+	#[case::comma_outside_braces("a,b", "a,b", true)]
+	#[case::trailing_backslash_dropped("*\\", "anything", true)]
+	#[case::empty_alternatives("{}a", "a", true)]
+	#[case::empty_pattern("", "", true)]
+	#[case::empty_pattern_needs_empty("", "a", false)]
+	#[case::double_star_is_star("a**b", "a/x/b", true)]
+	#[case::question_is_a_character("?", "é", true)]
+	#[case::nul_ends_the_pattern("a\0b", "a", true)]
+	#[case::prefix_and_suffix_overlap("env/*/main.jsonnet", "env/main.jsonnet", true)]
+	#[case::prefix_and_suffix_overlap_completely("a**a", "a", true)]
+	#[case::prefix_and_suffix_need_both("ab*ba", "ab", false)]
+	#[case::escaped_star_in_suffix(r"a*\*", "a*", true)]
+	#[case::two_stars_do_not_overlap("a*a*a", "aa", false)]
+	fn globs_match_like_gobwas(#[case] pattern: &str, #[case] path: &str, #[case] matches: bool) {
+		let glob = Exclude::compile(pattern).unwrap();
+		assert_eq!(glob.matches(path), matches, "{pattern:?} against {path:?}");
+	}
+
+	/// Each message is gobwas v0.2.3's.
+	#[rstest::rstest]
+	#[case::range_then_list("[a-cx]", "expected close range character")]
+	#[case::unfinished_range("[a-]", "unexpected end of input")]
+	#[case::dashes("[--]", "unexpected end of input")]
+	#[case::unclosed_class("[abc", "unexpected end of input")]
+	#[case::escaped_end("[a\\", "unexpected end of input")]
+	#[case::empty_class("[]", "could not parse range")]
+	#[case::empty_negated_class("[!]", "could not parse range")]
+	#[case::backwards_range("[z-a]", "hi character 'a' should be greater than lo 'z'")]
+	fn globs_are_refused_like_gobwas(#[case] pattern: &str, #[case] message: &str) {
+		let error = Exclude::compile(pattern).err().expect("refused");
+		assert_eq!(error.to_string(), message, "{pattern:?}");
+	}
+
 	#[test]
-	fn glob_syntax() {
-		let glob = |p: &str| Exclude::compile(p).unwrap();
-		assert!(glob("{a,b}/*.jsonnet").matches("b/x/y.jsonnet"));
-		assert!(glob("[!a]?.libsonnet").matches("bc.libsonnet"));
-		assert!(!glob("[!a]?.libsonnet").matches("ac.libsonnet"));
-		assert!(glob("[a-c]").matches("b"));
-		assert!(glob(r"\*").matches("*"));
-		assert!(Exclude::compile("[abc").is_err());
-		assert!(Exclude::compile("{a,b").is_err());
+	fn literals_are_borrowed_unless_escaped() {
+		assert!(matches!(
+			Exclude::compile("a/b.jsonnet").unwrap(),
+			Exclude::Literal(Cow::Borrowed("a/b.jsonnet"))
+		));
+		assert!(matches!(
+			Exclude::compile(r"a\,b").unwrap(),
+			Exclude::Literal(Cow::Owned(literal)) if literal == "a,b"
+		));
 	}
 
 	#[test]
@@ -272,6 +573,13 @@ mod tests {
 		assert_eq!(clean("a//b/../c.jsonnet"), "a/c.jsonnet");
 		assert_eq!(clean("../x/./y"), "../x/y");
 		assert_eq!(clean("/../a"), "/a");
-		assert_eq!(clean("."), ".");
+		assert_eq!(clean("a/"), "a");
+		assert_eq!(clean(""), ".");
+		for clean_already in [".", "/", "a/b", "../../a", "/a/b"] {
+			assert!(
+				matches!(clean(clean_already), Cow::Borrowed(p) if p == clean_already),
+				"{clean_already:?}"
+			);
+		}
 	}
 }

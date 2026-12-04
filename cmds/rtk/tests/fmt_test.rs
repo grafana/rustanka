@@ -46,12 +46,21 @@ struct Outcome {
 }
 
 fn run(binary: &str, args: &[&str], stdin: Option<&str>) -> Outcome {
+	run_in(TREE, binary, args, stdin)
+}
+
+fn stage(tree: &[(&str, &str)]) -> tempfile::TempDir {
 	let dir = tempfile::tempdir().unwrap();
-	for (path, content) in TREE {
+	for (path, content) in tree {
 		let path = dir.path().join(path);
 		fs::create_dir_all(path.parent().unwrap()).unwrap();
 		fs::write(path, content).unwrap();
 	}
+	dir
+}
+
+fn run_in(tree: &[(&str, &str)], binary: &str, args: &[&str], stdin: Option<&str>) -> Outcome {
+	let dir = stage(tree);
 	let mut child = Command::new(binary)
 		.arg("fmt")
 		.args(args)
@@ -125,4 +134,101 @@ fn fmt_fails_like_tk(#[case] args: &[&str], #[case] stdin: Option<&str>) {
 			);
 		}
 	}
+}
+
+/// Two projects, one asking for jrsonnet's quirks, and a file in neither. tk
+/// reads nothing from a `tkrc.yaml`, so these are rtk's alone.
+const PROJECTS: &[(&str, &str)] = &[
+	("go/tkrc.yaml", "spec: {}\n"),
+	("go/main.jsonnet", "[1_000, a==-1]"),
+	(
+		"jrsonnet/tkrc.yaml",
+		"spec:\n  fmt:\n    quirks: jrsonnet\n",
+	),
+	("jrsonnet/env/main.jsonnet", "[1_000, a==-1]"),
+	("loose.jsonnet", "[1_000]"),
+];
+
+#[test]
+fn fmt_follows_each_projects_quirks() {
+	let rtk = env!("CARGO_BIN_EXE_rtk");
+	let outcome = run_in(PROJECTS, rtk, &["jrsonnet", "loose.jsonnet"], None);
+	assert_eq!(outcome.code, Some(0), "{outcome:?}");
+	assert_eq!(
+		outcome.tree["jrsonnet/env/main.jsonnet"],
+		b"[1_000, a == -1]\n"
+	);
+	assert_eq!(outcome.tree["loose.jsonnet"], b"[1000]\n");
+
+	// go-jsonnet cannot parse `a==-1`, and a project without `spec.fmt` reads
+	// the language as go-jsonnet does.
+	let outcome = run_in(PROJECTS, rtk, &["go"], None);
+	assert_eq!(outcome.code, Some(1), "{outcome:?}");
+	assert!(outcome.stderr.contains("go/main.jsonnet"), "{outcome:?}");
+}
+
+/// Where the markers nest, each file takes its quirks from the `tkrc.yaml` the
+/// engine loads for it: the nearest one, which also beats a `jsonnetfile.json`
+/// nearer still.
+const NESTED: &[(&str, &str)] = &[
+	("tkrc.yaml", "spec:\n  fmt:\n    quirks: jrsonnet\n"),
+	("main.jsonnet", "[1_000]"),
+	("inner/tkrc.yaml", "spec: {}\n"),
+	("inner/main.jsonnet", "[1_000]"),
+	("vendored/jsonnetfile.json", "{}"),
+	("vendored/main.jsonnet", "[1_000]"),
+];
+
+#[rstest::rstest]
+#[case::outer_project("main.jsonnet", "tkrc.yaml", "[1_000]\n")]
+#[case::nearest_tkrc_wins("inner/main.jsonnet", "inner/tkrc.yaml", "[1000]\n")]
+#[case::tkrc_beats_a_nearer_jsonnetfile("vendored/main.jsonnet", "tkrc.yaml", "[1_000]\n")]
+fn fmt_reads_the_tkrc_the_engine_loads(
+	#[case] path: &str,
+	#[case] rc: &str,
+	#[case] expected: &str,
+) {
+	let staged = stage(NESTED);
+	let jpath = rtk_jsonnet::jpath::JPath::resolve(staged.path().join(path)).unwrap();
+	assert_eq!(
+		jpath.rc,
+		Some(staged.path().join(rc)),
+		"the engine's tkrc.yaml"
+	);
+
+	let outcome = run_in(NESTED, env!("CARGO_BIN_EXE_rtk"), &["."], None);
+	assert_eq!(outcome.code, Some(0), "{outcome:?}");
+	assert_eq!(outcome.tree[path], expected.as_bytes());
+}
+
+#[rstest::rstest]
+#[case::flag_beats_the_project(&["--quirks", "jrsonnet", "go"], "go/main.jsonnet", "[1_000, a == -1]\n")]
+#[case::flag_without_a_project(&["--quirks", "jrsonnet", "loose.jsonnet"], "loose.jsonnet", "[1_000]\n")]
+fn fmt_quirks_flag_overrides_tkrc(
+	#[case] args: &[&str],
+	#[case] path: &str,
+	#[case] expected: &str,
+) {
+	let outcome = run_in(PROJECTS, env!("CARGO_BIN_EXE_rtk"), args, None);
+	assert_eq!(outcome.code, Some(0), "{outcome:?}");
+	assert_eq!(outcome.tree[path], expected.as_bytes());
+}
+
+#[test]
+fn fmt_stdin_follows_the_working_directorys_project() {
+	let tree = [("tkrc.yaml", "spec:\n  fmt:\n    quirks: jrsonnet\n")];
+	let outcome = run_in(&tree, env!("CARGO_BIN_EXE_rtk"), &["-"], Some("[1_000]"));
+	assert_eq!(outcome.code, Some(0), "{outcome:?}");
+	assert_eq!(outcome.stdout, "[1_000]\n");
+}
+
+#[rstest::rstest]
+#[case::unknown_quirks("spec:\n  fmt:\n    quirks: c++\n")]
+#[case::not_yaml("spec: [\n")]
+fn fmt_fails_on_a_malformed_tkrc(#[case] tkrc: &str) {
+	let tree = [("tkrc.yaml", tkrc), ("main.jsonnet", "{a:1}")];
+	let outcome = run_in(&tree, env!("CARGO_BIN_EXE_rtk"), &["main.jsonnet"], None);
+	assert_eq!(outcome.code, Some(1), "{outcome:?}");
+	assert!(outcome.stderr.contains("tkrc.yaml"), "{outcome:?}");
+	assert_eq!(outcome.tree["main.jsonnet"], b"{a:1}");
 }

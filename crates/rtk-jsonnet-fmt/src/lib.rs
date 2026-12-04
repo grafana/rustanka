@@ -11,8 +11,12 @@
 //! piece of trivia, so [`convert`] only has to reshape it into the Go AST and
 //! rebuild each token's fodder the way go-jsonnet's lexer would have. The
 //! passes, `FixIndentation` and the unparser are ports of their Go originals.
+//!
+//! Where go-jsonnet and jrsonnet disagree about the language itself, as
+//! opposed to how to lay it out, [`Quirks`] picks a side.
 
 mod ast;
+mod checks;
 mod convert;
 mod fodder;
 mod indent;
@@ -20,7 +24,7 @@ mod passes;
 mod strings;
 mod unparse;
 
-use std::fmt;
+use std::{fmt, str::FromStr};
 
 use passes::Pass as _;
 
@@ -28,6 +32,45 @@ use passes::Pass as _;
 const INDENT: usize = 2;
 /// The most consecutive blank lines `formatter.DefaultOptions()` keeps.
 const MAX_BLANK_LINES: usize = 2;
+
+/// Whose reading of the language to follow where go-jsonnet and jrsonnet
+/// disagree. Layout is go-jsonnet's either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum Quirks {
+	/// go-jsonnet's, as `tk fmt`: digit separators are dropped (`1_000` is
+	/// `1000`), and `x in super.y` and an operator run together with a unary
+	/// one (`a==-1`) are parse errors.
+	#[default]
+	Go,
+	/// jrsonnet's: digit separators are kept, `x in super.y` is
+	/// `x in (super.y)`, and `a==-1` is `a == -1`.
+	Jrsonnet,
+}
+
+impl Quirks {
+	pub const NAMES: [&str; 2] = ["go", "jrsonnet"];
+}
+
+impl FromStr for Quirks {
+	type Err = String;
+
+	fn from_str(s: &str) -> Result<Self, Self::Err> {
+		match s {
+			"go" => Ok(Self::Go),
+			"jrsonnet" => Ok(Self::Jrsonnet),
+			_ => Err(format!("unknown quirks {s:?}, expected go or jrsonnet")),
+		}
+	}
+}
+
+impl fmt::Display for Quirks {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str(match self {
+			Self::Go => "go",
+			Self::Jrsonnet => "jrsonnet",
+		})
+	}
+}
 
 /// A file that could not be parsed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,8 +109,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Formats Jsonnet source as `formatter.Format(…, formatter.DefaultOptions())`.
-pub fn format(source: &str) -> Result<String, Error> {
+/// Formats Jsonnet source as `formatter.Format(…, formatter.DefaultOptions())`,
+/// reading the language as `quirks` says.
+pub fn format(source: &str, quirks: Quirks) -> Result<String, Error> {
 	let (file, errors) = jrsonnet_rowan_parser::parse(source);
 	if let Some(error) = errors.first() {
 		return Err(Error::at(
@@ -75,7 +119,8 @@ pub fn format(source: &str) -> Result<String, Error> {
 			error.error.to_string(),
 		));
 	}
-	let (mut root, mut final_fodder) = convert::Converter::convert(source, &file)?;
+	checks::Checks::run(source, &file, quirks)?;
+	let (mut root, mut final_fodder) = convert::Converter::convert(source, &file, quirks)?;
 
 	// The order of `FormatNode`.
 	passes::sort_imports(&mut root);

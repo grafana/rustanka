@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 
+use crate::ast::{StringKind, StringLit};
+
 /// `StringUnescape`.
 pub fn unescape(s: &str) -> Result<String, String> {
 	let mut out = String::with_capacity(s.len());
@@ -43,13 +45,21 @@ pub fn unescape(s: &str) -> Result<String, String> {
 	Ok(out)
 }
 
+/// Four hex digits, and nothing else: `from_str_radix` would also take a sign.
 fn hex4(chars: &mut std::str::Chars) -> Result<u32, String> {
-	let digits: String = chars.by_ref().take(4).collect();
-	if digits.len() != 4 {
-		return Err("Truncated unicode escape sequence in string literal.".to_owned());
+	let digits = chars.as_str();
+	let mut code = 0;
+	for _ in 0..4 {
+		let c = chars
+			.next()
+			.ok_or("Truncated unicode escape sequence in string literal.")?;
+		let digit = c.to_digit(16).ok_or_else(|| {
+			let digits: String = digits.chars().take(4).collect();
+			format!("Unicode escape sequence was malformed: {digits}")
+		})?;
+		code = code * 16 + digit;
 	}
-	u32::from_str_radix(&digits, 16)
-		.map_err(|_| format!("Unicode escape sequence was malformed: {digits}"))
+	Ok(code)
 }
 
 /// `StringEscape`.
@@ -105,42 +115,53 @@ pub fn is_valid_identifier(s: &str) -> bool {
 		)
 }
 
-/// The value of a `|||` text block, as go-jsonnet's lexer computes it: each
-/// line with the block's indentation removed, and the final newline dropped
-/// for `|||-`.
-pub fn block_value(text: &str) -> Option<String> {
-	let mut rest = text.strip_prefix("|||")?;
-	let chomp = rest.starts_with('-');
-	if chomp {
-		rest = &rest[1..];
-	}
-	rest = rest.trim_start_matches([' ', '\t', '\r']);
-	rest = rest.strip_prefix('\n')?;
+impl StringLit {
+	/// A `|||` text block as go-jsonnet's lexer reads one: each line with the
+	/// block's indentation removed, the final newline dropped for `|||-`, and
+	/// the indentation of its lines and of its terminator as written.
+	///
+	/// `FixIndentation` replaces both indentations for nearly every block, but
+	/// not for one it never visits, such as a comprehension's `if` condition.
+	pub fn block(text: &str) -> Option<Self> {
+		let mut rest = text.strip_prefix("|||")?;
+		let chomp = rest.starts_with('-');
+		if chomp {
+			rest = &rest[1..];
+		}
+		rest = rest.trim_start_matches([' ', '\t', '\r']);
+		rest = rest.strip_prefix('\n')?;
 
-	let mut value = String::new();
-	let blank_lines = rest.len() - rest.trim_start_matches('\n').len();
-	value.push_str(&rest[..blank_lines]);
-	rest = &rest[blank_lines..];
-	let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
-	if indent_len == 0 {
-		return None;
-	}
-	let indent = &rest[..indent_len];
-	loop {
-		rest = &rest[indent_len..];
-		let line_end = rest.find('\n')?;
-		value.push_str(&rest[..=line_end]);
-		rest = &rest[line_end + 1..];
+		let mut value = String::new();
 		let blank_lines = rest.len() - rest.trim_start_matches('\n').len();
 		value.push_str(&rest[..blank_lines]);
 		rest = &rest[blank_lines..];
-		if !rest.starts_with(indent) {
-			rest = rest.trim_start_matches([' ', '\t']);
-			rest.strip_prefix("|||")?;
-			if chomp {
-				value.pop();
+		let indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+		if indent_len == 0 {
+			return None;
+		}
+		let indent = &rest[..indent_len];
+		loop {
+			rest = &rest[indent_len..];
+			let line_end = rest.find('\n')?;
+			value.push_str(&rest[..=line_end]);
+			rest = &rest[line_end + 1..];
+			let blank_lines = rest.len() - rest.trim_start_matches('\n').len();
+			value.push_str(&rest[..blank_lines]);
+			rest = &rest[blank_lines..];
+			if !rest.starts_with(indent) {
+				let term_indent_len = rest.len() - rest.trim_start_matches([' ', '\t']).len();
+				let (term_indent, terminator) = rest.split_at(term_indent_len);
+				terminator.strip_prefix("|||")?;
+				if chomp {
+					value.pop();
+				}
+				return Some(Self {
+					kind: StringKind::Block,
+					value,
+					block_indent: indent.to_owned(),
+					block_term_indent: term_indent.to_owned(),
+				});
 			}
-			return Some(value);
 		}
 	}
 }

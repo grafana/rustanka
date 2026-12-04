@@ -4,4 +4,4 @@ mod rc;
 
 pub use common::*;
 pub use environment::*;
-pub use rc::{Rc, RcSpec};
+pub use rc::{FmtQuirks, FmtSpec, Rc, RcSpec};

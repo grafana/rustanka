@@ -97,6 +97,20 @@ impl JPath {
 		Self::find_root_directory_and_rc(path.as_ref()).map(|(root, _)| root)
 	}
 
+	/// The `tkrc.yaml` of the project `path` belongs to: `None` when the
+	/// project is marked by a `jsonnetfile.json` instead, or when `path` is
+	/// in no project at all.
+	pub fn project_rc<P>(path: P) -> Result<Option<PathBuf>, Error>
+	where
+		P: AsRef<Path>,
+	{
+		match Self::find_root_directory_and_rc(path.as_ref()) {
+			Ok((_, rc)) => Ok(rc),
+			Err(Error::CouldNotFindRoot { .. }) => Ok(None),
+			Err(error) => Err(error),
+		}
+	}
+
 	/// Find the environment base directory by looking for the entrypoint.
 	fn find_base_directory(path: &Path, root_directory: &Path) -> Result<PathBuf, Error> {
 		let abs_path = JPath::find_close_directory(Cow::Borrowed(path))?.into_owned();

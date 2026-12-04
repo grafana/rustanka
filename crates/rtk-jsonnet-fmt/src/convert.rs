@@ -11,7 +11,7 @@ use jrsonnet_rowan_parser::{
 	nodes::{SourceFile, Trivia},
 };
 
-use crate::{Error, ast::*, fodder::Fodder, strings};
+use crate::{Error, Quirks, ast::*, fodder::Fodder, strings};
 
 use SyntaxKind::*;
 
@@ -99,11 +99,16 @@ impl AstOrToken for SyntaxToken {
 pub struct Converter {
 	/// The fodder before each significant token, keyed by its offset.
 	fodders: HashMap<usize, Fodder>,
+	quirks: Quirks,
 }
 
 impl Converter {
 	/// Converts a parsed file into its root node and final fodder.
-	pub fn convert(source: &str, file: &SourceFile) -> Result<(Node, Fodder), Error> {
+	pub fn convert(
+		source: &str,
+		file: &SourceFile,
+		quirks: Quirks,
+	) -> Result<(Node, Fodder), Error> {
 		let mut fodders = HashMap::new();
 		let mut prev_end = 0;
 		for token in file
@@ -119,7 +124,7 @@ impl Converter {
 		}
 		let final_fodder = Fodder::lex(source, prev_end, source.len(), true);
 
-		let mut converter = Self { fodders };
+		let mut converter = Self { fodders, quirks };
 		let expr = file
 			.expr()
 			.ok_or_else(|| Error::at(source.len(), "unexpected end of file".to_owned()))?;
@@ -141,6 +146,11 @@ impl Converter {
 			stmts.push(children.node()?);
 		}
 		let base = children.node()?;
+		// rowan wraps a unary operator's operand in an extra `EXPR` when it
+		// begins with a statement, as in `-local x = 1; x`.
+		if base.kind() == EXPR && stmts.is_empty() && children.peek_kind().is_none() {
+			return self.expr(&base);
+		}
 		let mut suffixes = Vec::new();
 		while let Some(item) = children.next() {
 			suffixes.push(item.into_node().ok_or_else(|| {
@@ -148,9 +158,6 @@ impl Converter {
 			})?);
 		}
 
-		if base.kind() == EXPR_IMPORT && !suffixes.is_empty() {
-			return Err(computed_import(&base));
-		}
 		let mut suffixes = suffixes.into_iter().peekable();
 		let mut result = if is_super(&base) {
 			let first = suffixes
@@ -172,19 +179,6 @@ impl Converter {
 
 	fn expr_child(&mut self, children: &mut Children) -> Result<Node, Error> {
 		let node = children.node()?;
-		self.expr(&node)
-	}
-
-	/// The left operand of a binary operator. go-jsonnet parses everything after
-	/// `import` as the imported path, so `import 'a' + b` is a computed import.
-	fn import_operand(&mut self, children: &mut Children) -> Result<Node, Error> {
-		let node = children.node()?;
-		let inner = Children::of(&node);
-		if let [SyntaxElement::Node(base)] = inner.items.as_slice()
-			&& base.kind() == EXPR_IMPORT
-		{
-			return Err(computed_import(base));
-		}
 		self.expr(&node)
 	}
 
@@ -322,7 +316,7 @@ impl Converter {
 		let mut c = Children::of(node);
 		let expr = match node.kind() {
 			EXPR_BINARY => {
-				let left = self.import_operand(&mut c)?;
+				let left = self.expr_child(&mut c)?;
 				let op = c
 					.next()
 					.and_then(SyntaxElement::into_token)
@@ -375,7 +369,7 @@ impl Converter {
 			}
 			EXPR_OBJ_EXTEND => {
 				// rowan binds `a {…}[i]` as `a ({…}[i])`; go-jsonnet as `(a {…})[i]`.
-				let left = self.import_operand(&mut c)?;
+				let left = self.expr_child(&mut c)?;
 				let rhs = c.node()?;
 				let mut rhs_children = Children::of(&rhs);
 				let object = rhs_children.node()?;
@@ -432,7 +426,11 @@ impl Converter {
 				let token = c.token(FLOAT)?;
 				return Ok(Node::new(
 					self.fodder(&token),
-					Expr::Number(token.text().to_owned()),
+					// go-jsonnet's lexer drops the digit separators.
+					Expr::Number(match self.quirks {
+						Quirks::Go => token.text().replace('_', ""),
+						Quirks::Jrsonnet => token.text().to_owned(),
+					}),
 				));
 			}
 			EXPR_ARRAY => {
@@ -564,17 +562,9 @@ impl Converter {
 			STRING_SINGLE_VERBATIM => (StringKind::VerbatimSingle, &text[2..text.len() - 1]),
 			STRING_DOUBLE_VERBATIM => (StringKind::VerbatimDouble, &text[2..text.len() - 1]),
 			STRING_BLOCK => {
-				let value = strings::block_value(text)
+				let block = StringLit::block(text)
 					.ok_or_else(|| Error::at(token.start(), "invalid text block".to_owned()))?;
-				return Ok(Node::new(
-					fodder,
-					Expr::String(StringLit {
-						kind: StringKind::Block,
-						value,
-						block_indent: String::new(),
-						block_term_indent: String::new(),
-					}),
-				));
+				return Ok(Node::new(fodder, Expr::String(block)));
 			}
 			_ => return Err(unexpected(Some(&token.clone().into()), "a string")),
 		};
@@ -974,13 +964,6 @@ fn is_bare_super(expr: &SyntaxNode) -> bool {
 
 fn is_super(base: &SyntaxNode) -> bool {
 	base.kind() == EXPR_LITERAL && Children::of(base).peek_kind() == Some(SUPER_KW)
-}
-
-fn computed_import(import: &SyntaxNode) -> Error {
-	Error::at(
-		import.start(),
-		"Computed imports are not allowed".to_owned(),
-	)
 }
 
 impl Field {

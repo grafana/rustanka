@@ -364,12 +364,80 @@ Nothing loaded the file until this landed, so all four of its settings were
 inert. Reading it activates `disableNativeFunctions`, `maxStackDepth` and
 `jsonnetImplementation` as well as the version expectations.
 
+`spec.fmt.quirks` is rtk's own and only read by `rtk fmt` (see Formatting).
+
 Only `spec` is read, so `apiVersion`, `kind` and `metadata` may be omitted —
 deserializing `Rc` directly demanded a `metadata` it has no use for. And
 `--max-stack` lost its default of 500: a default was passed on every run and so
 always beat the depth a project asked for, which is why `maxStackDepth` could
 never take effect. Unset, the project's depth applies; failing that, the same 500
 tk uses.
+
+## Formatting
+
+`rtk fmt` writes what `tk fmt` writes, which is go-jsonnet v0.22.0's formatter
+with `formatter.DefaultOptions()`. That formatter is not width-based: it keeps
+the line breaks it is given and normalises everything else, so jrsonnet's own
+dprint-based formatter cannot be made to agree with it. `crates/rtk-jsonnet-fmt`
+reuses jrsonnet's lossless rowan parser instead of porting go-jsonnet's lexer
+and parser, rebuilds go's AST and comment "fodder" from the CST, and ports the
+passes, `FixIndentation` and the unparser line for line — bugs included. Its
+tests' expected outputs come from go-jsonnet itself; go's formatter is not
+idempotent (`FixParens` strips one level per run), so neither is this one.
+
+### Quirks
+
+Where go-jsonnet and jrsonnet disagree about the language rather than its
+layout, `Quirks` chooses. Go's is the default, as `tk fmt`:
+
+- digit separators are dropped (`1_000` becomes `1000`);
+- `x in super.y` is a parse error, where jrsonnet reads `x in (super.y)`;
+- an operator run together with a unary one (`a==-1`, `a&&!b`, `{a::-1}`) is a
+  parse error, through a go-jsonnet lexer bug that winds the run back to its
+  first character. `a[1::-1]` survives that and is accepted.
+
+A project picks jrsonnet's with `spec.fmt.quirks: jrsonnet` in its `tkrc.yaml`,
+and `--quirks` overrides every project. tk fmt takes arbitrary paths, so the
+`tkrc.yaml` is the nearest one above each *file*, and stdin uses the working
+directory's. A file in no project, or one marked only by `jsonnetfile.json`, is
+formatted as tk would. A malformed `tkrc.yaml` fails the command, as it does
+everywhere else; its version expectations are not checked, since formatting
+evaluates nothing.
+
+What every implementation refuses is refused whatever the quirks: an
+unterminated `/*` and a computed import (`x + import 'a' + b`, which go parses
+as importing `'a' + b`).
+
+### Excludes
+
+`--exclude` globs are gobwas/glob v0.2.3's syntax, ported rather than mapped
+onto a Rust glob crate: none of globset, glob, wildmatch, wax, fast-glob or
+glob-match can be configured to agree with it (`^` negating, `**/` matching
+nothing, unclosed `{` refused, `?` matching a byte). Patterns are accepted and
+refused as gobwas does, with its messages. Its matcher is not ported, but its
+`PrefixSuffix` is, because a real exclude can hit it: text, `*`, text is checked
+as a prefix and a suffix that may overlap, so `env/*/main.jsonnet` excludes
+`env/main.jsonnet`.
+
+### Deliberate divergences
+
+- Only files that change are rewritten; tk rewrites every file it visits, so an
+  unwritable formatted file stops tk and not rtk.
+- Parse errors are worded as rtk words them.
+- Import sorting is stable, which only differs from go's `sort.Slice` for more
+  than 12 imports with equal keys.
+- `-e` is split on commas without pflag's CSV quoting.
+
+### The parser fixes this needed
+
+Two of the differences turned out to be bugs in the shared lexer and parsers,
+so fixing them changed what rtk *evaluates*, towards tk:
+
+- a lone `\r` ended a `//` or `#` comment, so `1 // c\r+ 2` evaluated to `3`
+  where tk, libjsonnet and jrsonnet's own peg parser give `1`;
+- unary operators bound looser than `*`, `/` and `%` in both the rowan parser
+  and `jrsonnet-ir-parser`, so `~1 * 2` was `~(1 * 2)`, `-3`, where everything
+  else gives `-4`.
 
 ## Performance and Memory
 

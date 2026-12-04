@@ -2,10 +2,23 @@
 //! go-jsonnet v0.22.0's formatter with `formatter.DefaultOptions()`. Note
 //! that it is not idempotent: `FixParens` removes one level of nesting per run.
 
+use crate::Quirks;
+
 #[track_caller]
 fn check(input: &str, expected: &str) {
-	let formatted = crate::format(input).unwrap();
+	check_with(Quirks::Go, input, expected);
+}
+
+#[track_caller]
+fn check_with(quirks: Quirks, input: &str, expected: &str) {
+	let formatted = crate::format(input, quirks).unwrap();
 	assert_eq!(formatted, expected, "formatting {input:?}");
+}
+
+#[track_caller]
+fn rejects(quirks: Quirks, input: &str) {
+	let result = crate::format(input, quirks);
+	assert!(result.is_err(), "formatting {input:?}: {result:?}");
 }
 
 #[test]
@@ -54,6 +67,14 @@ c
 }
 
 #[test]
+fn carriage_return_does_not_end_a_comment() {
+	check(
+		"{\n  a: 1, // note\r  b: 2,\n  c: 3, # more\r\n}\n",
+		"{\n  a: 1,  // note\r  b: 2,\n  c: 3,  // more\n}\n",
+	);
+}
+
+#[test]
 fn comment_style() {
 	check(
 		r"#!/usr/bin/env jsonnet
@@ -80,6 +101,28 @@ fn comment_style() {
   */
   c: 3,
 }
+",
+	);
+}
+
+#[test]
+fn comprehension_condition_text_block() {
+	check(
+		r"[x for x in a if |||
+    blk
+  ||| == x]",
+		r"[x for x in a if |||
+    blk
+  ||| == x]
+",
+	);
+}
+
+#[test]
+fn comprehension_over_super() {
+	check(
+		r"{ a: [x for x in super.y] }",
+		r"{ a: [x for x in super.y] }
 ",
 	);
 }
@@ -119,6 +162,15 @@ b) f(a,
 function(a,
          b) f(a,
               b)
+",
+	);
+}
+
+#[test]
+fn digit_separators() {
+	check(
+		r"[1_000, 1e1_0, 1.0_1, a[1_0]]",
+		r"[1000, 1e10, 1.01, a[10]]
 ",
 	);
 }
@@ -328,6 +380,15 @@ fn slice_colons() {
 }
 
 #[test]
+fn slice_double_colon_before_unary() {
+	check(
+		r"[a[1::-1], a[::-1], a[:-1]]",
+		r"[a[1::-1], a[::-1], a[:-1]]
+",
+	);
+}
+
+#[test]
 fn sort_imports() {
 	check(
 		r#"local z = import 'z.libsonnet';  // zed
@@ -420,4 +481,83 @@ fn trailing_commas() {
 ] + [1, 2] + { a: 1 } + [x for x in y] + { [k]: 1 for k in y }
 ",
 	);
+}
+
+#[test]
+fn unary_binds_tighter_than_multiplication() {
+	check(
+		r"local x = -a *
+  b; [x, !c
+% d, ~e / f
+]",
+		r"local x = -a *
+          b; [
+  x,
+  !c
+  % d,
+  ~e / f,
+]
+",
+	);
+}
+
+#[test]
+fn unary_statements() {
+	check(
+		r"[-local x = 1; x, !assert true; x]",
+		r"[-local x = 1; x, !assert true; x]
+",
+	);
+}
+
+/// Each of these is a parse error to go-jsonnet.
+#[rstest::rstest]
+#[case::collapsed_and(r"a&&!b")]
+#[case::collapsed_dollar(r"self.a==$.a")]
+#[case::collapsed_equality(r"a==-1")]
+#[case::collapsed_visibility(r"{a::-1}")]
+#[case::computed_import_on_the_right(r"x + import 'a' + b")]
+#[case::computed_import_under_unary(r"-import 'a' + b")]
+#[case::sign_in_unicode_escape(r#""\u+abc""#)]
+#[case::suffix_after_in_super(r"x in super.b")]
+#[case::unterminated_comment(r"{a: 1} /* x")]
+fn go_rejects(#[case] input: &str) {
+	rejects(Quirks::Go, input);
+}
+
+#[test]
+fn jrsonnet_digit_separators_are_kept() {
+	check_with(
+		Quirks::Jrsonnet,
+		r"[1_000, 1e1_0]",
+		r"[1_000, 1e1_0]
+",
+	);
+}
+
+#[test]
+fn jrsonnet_operators_are_not_collapsed() {
+	check_with(
+		Quirks::Jrsonnet,
+		r"[a==-1, a&&!b, {a::-1}]",
+		r"[a == -1, a && !b, { a:: -1 }]
+",
+	);
+}
+
+#[test]
+fn jrsonnet_suffix_after_in_super_is_indexed() {
+	check_with(
+		Quirks::Jrsonnet,
+		r"x in super.b",
+		r"x in super.b
+",
+	);
+}
+
+/// Refused by every implementation, whatever the quirks.
+#[test]
+fn jrsonnet_still_rejects() {
+	rejects(Quirks::Jrsonnet, r"{a: 1} /* x");
+	rejects(Quirks::Jrsonnet, r"x + import 'a' + b");
 }
