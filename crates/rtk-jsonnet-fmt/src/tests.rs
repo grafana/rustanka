@@ -606,3 +606,7 @@ fn jrsonnet_still_rejects() {
 	rejects(Quirks::Jrsonnet, r"{a: 1} /* x");
 	rejects(Quirks::Jrsonnet, r"x + import 'a' + b");
 }
+
+mod layout;
+mod lexing;
+mod parsing;

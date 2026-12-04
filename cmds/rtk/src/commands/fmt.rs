@@ -721,6 +721,8 @@ impl<'a> Glob<'a> {
 mod tests {
 	use super::*;
 
+	mod edge_cases;
+
 	#[test]
 	fn default_excludes_match_like_gobwas() {
 		let excludes: Vec<_> = ["**/.*", ".*", "**/vendor/**", "vendor/**"]
