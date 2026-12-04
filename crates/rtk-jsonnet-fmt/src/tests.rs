@@ -510,12 +510,57 @@ fn unary_statements() {
 	);
 }
 
+/// Each operator run here lexes the same in go-jsonnet as in jrsonnet.
+#[rstest::rstest]
+#[case::dollars(r"$*$", "$ * $\n")]
+#[case::dollar_in_slice(r"a[$:-1]", "a[$:-1]\n")]
+#[case::plus_visibility(r"{a+::1}", "{ a+:: 1 }\n")]
+#[case::slice_step(r"a[1::-1]", "a[1::-1]\n")]
+#[case::sign_after_operator(r"a+-b", "a + -b\n")]
+#[case::sign_after_division(r"a/-b", "a / -b\n")]
+#[case::field_then_sign(r"{ a:-1 }", "{ a: -1 }\n")]
+fn operators_lexed_alike(#[case] input: &str, #[case] expected: &str) {
+	check(input, expected);
+}
+
+/// What follows `in super` is handed back to the enclosing operators, as
+/// go-jsonnet's parser does, and accepted wherever one of them can take it.
+#[rstest::rstest]
+#[case::after_error(r"0+error a in super-1", "0 + error a in super - 1\n")]
+#[case::after_local(r"0+local x=1; a in super-1", "0 + local x = 1; a in super - 1\n")]
+#[case::after_unary_function(r"-function() a in super+1", "-function() a in super + 1\n")]
+#[case::dangling_else(
+	r"if c then 0 + if d then a in super - 1 else b",
+	"if c then 0 + if d then a in super - 1 else b\n"
+)]
+fn in_super_hands_back(#[case] input: &str, #[case] expected: &str) {
+	check(input, expected);
+}
+
+/// Formatting recurses on the tree's depth, so the stack has to grow with it.
+#[rstest::rstest]
+#[case::binary("0+", "0", "")]
+#[case::parens("(", "0", ")")]
+#[case::arrays("[", "0", "]")]
+#[case::unary("-", "0", "")]
+fn deep_nesting(#[case] open: &str, #[case] middle: &str, #[case] close: &str) {
+	let input = format!("{}{middle}{}", open.repeat(3000), close.repeat(3000));
+	crate::format(&input, Quirks::Go).unwrap();
+}
+
 /// Each of these is a parse error to go-jsonnet.
 #[rstest::rstest]
 #[case::collapsed_and(r"a&&!b")]
 #[case::collapsed_dollar(r"self.a==$.a")]
 #[case::collapsed_equality(r"a==-1")]
 #[case::collapsed_visibility(r"{a::-1}")]
+#[case::collapsed_dollar_comparison(r"$<0")]
+#[case::collapsed_plus_visibility(r"{a+::-1}")]
+#[case::in_super_then_tighter(r"0 + if d then a in super * 2 else b")]
+#[case::in_super_in_then_branch(r"if c then a in super*2 else b")]
+#[case::in_super_after_unary(r"0*-a in super+1")]
+#[case::in_super_at_the_top(r"a in super+1")]
+#[case::in_super_claims_no_second_else(r"if c then 0 + if d then a in super - 1 else b else e")]
 #[case::computed_import_on_the_right(r"x + import 'a' + b")]
 #[case::computed_import_under_unary(r"-import 'a' + b")]
 #[case::sign_in_unicode_escape(r#""\u+abc""#)]

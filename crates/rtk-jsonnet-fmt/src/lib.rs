@@ -33,6 +33,18 @@ const INDENT: usize = 2;
 /// The most consecutive blank lines `formatter.DefaultOptions()` keeps.
 const MAX_BLANK_LINES: usize = 2;
 
+/// How close to the end of the stack recursion may get before it moves to a
+/// fresh segment, and how large each new segment is. go-jsonnet grows its
+/// goroutine stacks, so nesting tk formats must not overflow here.
+const RED_ZONE: usize = 128 * 1024;
+const STACK_SEGMENT: usize = 2 * 1024 * 1024;
+
+/// Runs `f`, on a new stack segment if this one is nearly used up. Every
+/// recursion over the tree goes through it.
+fn grow<R>(f: impl FnOnce() -> R) -> R {
+	stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, f)
+}
+
 /// Whose reading of the language to follow where go-jsonnet and jrsonnet
 /// disagree. Layout is go-jsonnet's either way.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]

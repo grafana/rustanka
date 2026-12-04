@@ -104,7 +104,10 @@ impl JPath {
 	where
 		P: AsRef<Path>,
 	{
-		match Self::find_root_directory_and_rc(path.as_ref()) {
+		// Lexically, as `resolve` does: `project/../loose.jsonnet` is no
+		// part of `project`.
+		let path = normalize_path(&JPath::make_absolute(Cow::Borrowed(path.as_ref()))?);
+		match Self::find_root_directory_and_rc(&path) {
 			Ok((_, rc)) => Ok(rc),
 			Err(Error::CouldNotFindRoot { .. }) => Ok(None),
 			Err(error) => Err(error),
@@ -308,6 +311,19 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+
+	#[test]
+	fn test_project_rc_leaves_a_project_lexically() {
+		let temp = TempDir::new().unwrap();
+		let root = temp.path();
+		fs::create_dir_all(root.join("project")).unwrap();
+		fs::write(root.join("project/tkrc.yaml"), "").unwrap();
+
+		let inside = JPath::project_rc(root.join("project/x/../main.jsonnet")).unwrap();
+		assert_eq!(inside, Some(root.join("project/tkrc.yaml")));
+		let outside = JPath::project_rc(root.join("project/../loose.jsonnet")).unwrap();
+		assert_eq!(outside, None);
+	}
 
 	#[test]
 	fn test_resolve_finds_root_and_base() {

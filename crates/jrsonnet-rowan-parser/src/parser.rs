@@ -280,7 +280,17 @@ impl fmt::Display for ExpectedSyntax {
 	}
 }
 
+/// How close to the end of the stack parsing may get before it moves to a
+/// fresh segment, and how large each new segment is: nesting is limited by
+/// memory rather than by the thread's stack.
+const RED_ZONE: usize = 128 * 1024;
+const STACK_SEGMENT: usize = 2 * 1024 * 1024;
+
 fn expr(p: &mut Parser) -> CompletedMarker {
+	stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, || expr_inner(p))
+}
+
+fn expr_inner(p: &mut Parser) -> CompletedMarker {
 	let m = p.start();
 	while p.at(T![local]) || p.at(T![assert]) {
 		let m = p.start();
@@ -315,6 +325,15 @@ fn expr(p: &mut Parser) -> CompletedMarker {
 }
 
 fn expr_binding_power(
+	p: &mut Parser,
+	minimum_binding_power: u8,
+) -> Result<CompletedMarker, CompletedMarker> {
+	stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, || {
+		expr_binding_power_inner(p, minimum_binding_power)
+	})
+}
+
+fn expr_binding_power_inner(
 	p: &mut Parser,
 	minimum_binding_power: u8,
 ) -> Result<CompletedMarker, CompletedMarker> {

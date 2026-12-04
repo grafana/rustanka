@@ -3,7 +3,19 @@
 //! Field names follow `ast/ast.go`, so the passes can be read side by side with
 //! their Go originals.
 
+use std::mem;
+
 use crate::fodder::Fodder;
+
+/// Freeing a tree recurses as deeply as building it did.
+impl Drop for Node {
+	fn drop(&mut self) {
+		if stacker::remaining_stack().is_some_and(|left| left < crate::RED_ZONE) {
+			let kind = mem::replace(&mut self.kind, Box::new(Expr::Keyword("null")));
+			crate::grow(move || drop(kind));
+		}
+	}
+}
 
 #[derive(Debug)]
 pub struct Node {
@@ -19,6 +31,16 @@ impl Node {
 			fodder,
 			kind: Box::new(kind),
 		}
+	}
+
+	/// Takes the node out, leaving a placeholder behind.
+	pub fn take(&mut self) -> Self {
+		mem::replace(self, Self::new(Fodder::default(), Expr::Keyword("null")))
+	}
+
+	/// Takes the node's expression, leaving a placeholder behind.
+	pub fn take_kind(&mut self) -> Expr {
+		*mem::replace(&mut self.kind, Box::new(Expr::Keyword("null")))
 	}
 
 	/// `leftRecursive`.

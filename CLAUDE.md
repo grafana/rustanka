@@ -391,10 +391,18 @@ Where go-jsonnet and jrsonnet disagree about the language rather than its
 layout, `Quirks` chooses. Go's is the default, as `tk fmt`:
 
 - digit separators are dropped (`1_000` becomes `1000`);
-- `x in super.y` is a parse error, where jrsonnet reads `x in (super.y)`;
+- `x in super` ends at `super`, where jrsonnet reads `x in (super.y)`. Whatever
+  follows is handed back to the enclosing operators, as go's precedence-climbing
+  parser does, so `0 + error a in super - 1` is accepted and `x in super.y` is
+  not. A binary operator is only taken by a frame of its own level, so an
+  operator tighter than the one before the construct is an error, and an `if`
+  whose then-branch leaves one ends there, giving its `else` to an enclosing
+  `if`. The converter carries this as a `Tail` and a dangling `else`;
 - an operator run together with a unary one (`a==-1`, `a&&!b`, `{a::-1}`) is a
-  parse error, through a go-jsonnet lexer bug that winds the run back to its
-  first character. `a[1::-1]` survives that and is accepted.
+  parse error, through a go-jsonnet lexer bug that winds a symbol run ending in
+  `+ - ~ ! $` back to its first character. The check lexes each run as go does
+  and compares tokens, so `$*$`, `a[$:-1]`, `{a+::1}` and `a[1::-1]` survive it
+  and `$<0` and `{a+::-1}` do not.
 
 A project picks jrsonnet's with `spec.fmt.quirks: jrsonnet` in its `tkrc.yaml`,
 and `--quirks` overrides every project. tk fmt takes arbitrary paths, so the
@@ -408,16 +416,49 @@ What every implementation refuses is refused whatever the quirks: an
 unterminated `/*` and a computed import (`x + import 'a' + b`, which go parses
 as importing `'a' + b`).
 
+A project's `tkrc.yaml` is found lexically, as `JPath::resolve` finds one, so
+`project/../loose.jsonnet` belongs to no project.
+
+### Deep input
+
+The parser, the converter, the passes and the unparser all recurse on the
+tree's depth, so each recursion grows the stack with `stacker`, which jrsonnet
+already uses, and so does dropping a `Node`. Thousands of levels format; tens of
+thousands take seconds, all of it in rowan's `node_cache`, which re-hashes
+whole subtrees and is upstream's. tk itself is about as slow at that depth and
+dies outright at around 100k.
+
 ### Excludes
 
 `--exclude` globs are gobwas/glob v0.2.3's syntax, ported rather than mapped
 onto a Rust glob crate: none of globset, glob, wildmatch, wax, fast-glob or
 glob-match can be configured to agree with it (`^` negating, `**/` matching
 nothing, unclosed `{` refused, `?` matching a byte). Patterns are accepted and
-refused as gobwas does, with its messages. Its matcher is not ported, but its
-`PrefixSuffix` is, because a real exclude can hit it: text, `*`, text is checked
-as a prefix and a suffix that may overlap, so `env/*/main.jsonnet` excludes
-`env/main.jsonnet`.
+refused as gobwas does, with its messages. Its matcher is not ported, but
+the bugs a real exclude can hit are reproduced:
+
+- `PrefixSuffix`: text, `*`, text is checked as a prefix and a suffix that may
+  overlap, so `env/*/main.jsonnet` excludes `env/main.jsonnet`. This survives
+  inside a `{…}` and inside its alternatives, unless gobwas factors out a part
+  every alternative starts or ends with.
+- An empty `{}` makes the pattern match nothing, unless it is the whole
+  pattern or only empty groups come before a `*`.
+- U+FFFD is refused as `could not read rune`, being what Go reads invalid
+  UTF-8 as. A NUL cannot reach it from a command line.
+- Nesting is bounded by the regex crate's nest limit, raised to 4096.
+
+What is left — non-ASCII text in fixed-length patterns, merged negated classes,
+the rest of what an empty `{}` does, and the patterns gobwas panics on — was
+measured against gobwas itself and left alone.
+
+### Walking
+
+`find_files` mirrors `filepath.WalkDir`. A named file is formatted whatever it
+is called. A directory is read as it is spelled, but what is found in it is
+named by `filepath.Join`, which cleans lexically, and walked by that name: so
+`link/..` lists the symlink's real parent and then looks for its entries beside
+`link`. A symlink to a directory is not followed unless spelled with a trailing
+slash, since WalkDir `Lstat`s its root.
 
 ### Deliberate divergences
 
@@ -427,6 +468,8 @@ as a prefix and a suffix that may overlap, so `env/*/main.jsonnet` excludes
 - Import sorting is stable, which only differs from go's `sort.Slice` for more
   than 12 imports with equal keys.
 - `-e` is split on commas without pflag's CSV quoting.
+- Invalid UTF-8 inside a file is refused; go reads it as U+FFFD.
+- `|||-` followed by a whitespace-only line is formatted; tk panics.
 
 ### The parser fixes this needed
 

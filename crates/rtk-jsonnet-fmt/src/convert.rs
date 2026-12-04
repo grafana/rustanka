@@ -100,6 +100,127 @@ pub struct Converter {
 	/// The fodder before each significant token, keyed by its offset.
 	fodders: HashMap<usize, Fodder>,
 	quirks: Quirks,
+	/// What follows a `x in super` that jrsonnet parsed into it, while its
+	/// enclosing expressions are converted.
+	tail: Option<Tail>,
+	/// An `else` jrsonnet gave to an `if` that go-jsonnet ended before it,
+	/// with its offset, fodder and branch, for an enclosing `if` to take.
+	dangling_else: Option<(usize, Fodder, Node)>,
+}
+
+/// The operators after `x in super`.
+///
+/// go-jsonnet ends `x in super` at `super`, while jrsonnet goes on to read
+/// `x in (super - 1)`. A tighter operator after it is therefore go's to parse
+/// in whatever encloses the `in`, where it is only allowed when the `in` ended
+/// a construct whose right operand position is still open: `0 + error a in
+/// super - 1` is `(0 + error a in super) - 1`, but `a in super - 1` and `0 +
+/// (a in super - 1)` fail to parse.
+struct Tail {
+	/// In source order, so each binds no tighter than the one before.
+	ops: Vec<TailOp>,
+	/// How many `ops` have been attached already.
+	next: usize,
+	/// Whether an enclosing operator has taken the tail, so that every
+	/// remaining operator is a binary operator of the expression around it.
+	handed_back: bool,
+}
+
+struct TailOp {
+	at: usize,
+	op_fodder: Fodder,
+	op: String,
+	right: Node,
+}
+
+impl Tail {
+	fn peek(&self) -> &str {
+		&self.ops[self.next].op
+	}
+
+	fn is_empty(&self) -> bool {
+		self.next == self.ops.len()
+	}
+
+	fn unexpected(&self) -> Error {
+		let op = &self.ops[self.next];
+		Error::at(op.at, format!("Did not expect: {:?}", op.op))
+	}
+
+	/// Attaches to `node` every operator binding tighter than `level`.
+	fn fold(&mut self, mut node: Node, level: u8) -> Node {
+		while !self.is_empty() && precedence(self.peek()) < level {
+			let op = &mut self.ops[self.next];
+			self.next += 1;
+			node = Node::new(
+				Fodder::default(),
+				Expr::Binary {
+					left: node,
+					op_fodder: std::mem::take(&mut op.op_fodder),
+					op: std::mem::take(&mut op.op),
+					right: op.right.take(),
+				},
+			);
+		}
+		node
+	}
+}
+
+/// go-jsonnet's `BinaryOpPrecedence`: lower binds tighter.
+fn precedence(op: &str) -> u8 {
+	match op {
+		"*" | "/" | "%" => 5,
+		"+" | "-" => 6,
+		"<<" | ">>" => 7,
+		"<" | "<=" | ">" | ">=" | "in" => 8,
+		"==" | "!=" => 9,
+		"&" => 10,
+		"^" => 11,
+		"|" => 12,
+		"&&" => 13,
+		_ => 14,
+	}
+}
+
+/// Whether go-jsonnet parses `expr` starting with a keyword that takes the
+/// rest of the expression, which returns straight to the operator before it.
+fn is_construct(expr: &SyntaxNode) -> bool {
+	let children = Children::of(expr);
+	match children.items.first().and_then(SyntaxElement::as_node) {
+		Some(first) if matches!(first.kind(), STMT_LOCAL | STMT_ASSERT) => true,
+		Some(first) if first.kind() == EXPR && children.items.len() == 1 => is_construct(first),
+		Some(first) => {
+			children.items.len() == 1
+				&& matches!(first.kind(), EXPR_ERROR | EXPR_IF_THEN_ELSE | EXPR_FUNCTION)
+		}
+		None => false,
+	}
+}
+
+/// For the right operand of `in`, the `super` it starts with and the binary
+/// operators jrsonnet applied to it, outermost first: none for a bare
+/// `super`, and `None` when it does not start with a bare `super`.
+fn super_spine(expr: &SyntaxNode) -> Option<(SyntaxToken, Vec<SyntaxNode>)> {
+	let mut spine = Vec::new();
+	let mut expr = expr.clone();
+	loop {
+		if is_bare_super(&expr) {
+			let super_kw = expr
+				.descendants_with_tokens()
+				.find_map(|e| e.into_token().filter(|t| t.kind() == SUPER_KW))?;
+			return Some((super_kw, spine));
+		}
+		let children = Children::of(&expr);
+		let [SyntaxElement::Node(base)] = &children.items[..] else {
+			return None;
+		};
+		if base.kind() != EXPR_BINARY {
+			return None;
+		}
+		let left = Children::of(base).node().ok()?;
+		spine.push(base.clone());
+		expr = left;
+	}
 }
 
 impl Converter {
@@ -124,7 +245,12 @@ impl Converter {
 		}
 		let final_fodder = Fodder::lex(source, prev_end, source.len(), true);
 
-		let mut converter = Self { fodders, quirks };
+		let mut converter = Self {
+			fodders,
+			quirks,
+			tail: None,
+			dangling_else: None,
+		};
 		let expr = file
 			.expr()
 			.ok_or_else(|| Error::at(source.len(), "unexpected end of file".to_owned()))?;
@@ -138,8 +264,45 @@ impl Converter {
 			.unwrap_or_default()
 	}
 
-	/// Converts an `EXPR` (or an alias of one): statements, a base, suffixes.
+	/// Converts an `EXPR` (or an alias of one) wherever go-jsonnet parses a
+	/// whole expression of its own: nothing can follow it.
 	fn expr(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
+		let outer = self.dangling_else.take();
+		let node = self.operand(node)?;
+		let node = match self.tail.take() {
+			None => node,
+			Some(mut tail) if tail.handed_back => tail.fold(node, u8::MAX),
+			Some(tail) => return Err(tail.unexpected()),
+		};
+		if let Some((at, ..)) = self.dangling_else {
+			return Err(Error::at(at, "Did not expect: \"else\"".to_owned()));
+		}
+		self.dangling_else = outer;
+		Ok(node)
+	}
+
+	/// Converts the body of `local`, `assert`, `error`, `if` or `function`,
+	/// which go-jsonnet ends wherever its own expression does. Anything after
+	/// that belongs to whatever the construct is part of.
+	fn body(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
+		let node = self.operand(node)?;
+		match self.tail.take() {
+			Some(mut tail) if tail.handed_back => Ok(tail.fold(node, u8::MAX)),
+			tail => {
+				self.tail = tail;
+				Ok(node)
+			}
+		}
+	}
+
+	/// Converts an `EXPR` that is part of a larger one, leaving any `Tail` it
+	/// ends with for that one to deal with.
+	fn operand(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
+		debug_assert!(self.tail.is_none(), "a tail is dealt with straight away");
+		crate::grow(|| self.expr_node(node))
+	}
+
+	fn expr_node(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
 		let mut children = Children::of(node);
 		let mut stmts = Vec::new();
 		while matches!(children.peek_kind(), Some(STMT_LOCAL | STMT_ASSERT)) {
@@ -149,7 +312,7 @@ impl Converter {
 		// rowan wraps a unary operator's operand in an extra `EXPR` when it
 		// begins with a statement, as in `-local x = 1; x`.
 		if base.kind() == EXPR && stmts.is_empty() && children.peek_kind().is_none() {
-			return self.expr(&base);
+			return self.expr_node(&base);
 		}
 		let mut suffixes = Vec::new();
 		while let Some(item) = children.next() {
@@ -159,6 +322,12 @@ impl Converter {
 		}
 
 		let mut suffixes = suffixes.into_iter().peekable();
+		if self.tail.is_some() && suffixes.peek().is_some() {
+			return Err(Error::at(
+				node.start(),
+				"unexpected suffix after `in super`".to_owned(),
+			));
+		}
 		let mut result = if is_super(&base) {
 			let first = suffixes
 				.next()
@@ -171,10 +340,124 @@ impl Converter {
 			result = self.suffix(result, &suffix)?;
 		}
 
+		if stmts.is_empty() {
+			return Ok(result);
+		}
+		// The statements are a construct, and their binds are expressions of
+		// their own.
+		let tail = match self.tail.take() {
+			Some(mut tail) if tail.handed_back => {
+				result = tail.fold(result, u8::MAX);
+				None
+			}
+			tail => tail,
+		};
 		for stmt in stmts.iter().rev() {
 			result = self.stmt(stmt, result)?;
 		}
+		self.tail = tail;
 		Ok(result)
+	}
+
+	fn binary(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
+		let mut c = Children::of(node);
+		let left = self.operand(&c.node()?)?;
+		let op = c
+			.next()
+			.and_then(SyntaxElement::into_token)
+			.ok_or_else(|| Error::at(node.start(), "expected a binary operator".to_owned()))?;
+		let op_fodder = self.fodder(&op);
+		let right = c.node()?;
+		match op.kind() {
+			NULL_COAELSE => return Err(unsupported(&op, "`??`")),
+			ERROR_NO_OPERATOR => return Err(unsupported(&op, "a missing operator")),
+			_ => {}
+		}
+
+		// `x in super` ended inside the left operand, so this operator is part
+		// of what follows it.
+		if let Some(mut tail) = self.tail.take() {
+			if tail.handed_back {
+				return Err(unsupported(&op, "an operator after `in super`"));
+			}
+			tail.ops.push(TailOp {
+				at: op.start(),
+				op_fodder,
+				op: op.text().to_owned(),
+				right: self.expr(&right)?,
+			});
+			self.tail = Some(tail);
+			return Ok(left);
+		}
+
+		if op.kind() == IN_KW
+			&& let Some((super_kw, spine)) = super_spine(&right)
+		{
+			let super_fodder = self.fodder(&super_kw);
+			let mut ops = Vec::with_capacity(spine.len());
+			for binary in spine.iter().rev() {
+				let mut c = Children::of(binary);
+				c.node()?;
+				let op = c
+					.next()
+					.and_then(SyntaxElement::into_token)
+					.ok_or_else(|| {
+						Error::at(binary.start(), "expected a binary operator".to_owned())
+					})?;
+				ops.push(TailOp {
+					at: op.start(),
+					op_fodder: self.fodder(&op),
+					op: op.text().to_owned(),
+					right: self.expr(&c.node()?)?,
+				});
+			}
+			if !ops.is_empty() {
+				self.tail = Some(Tail {
+					ops,
+					next: 0,
+					handed_back: false,
+				});
+			}
+			return Ok(Node::new(
+				Fodder::default(),
+				Expr::InSuper {
+					index: left,
+					in_fodder: op_fodder,
+					super_fodder,
+				},
+			));
+		}
+
+		let mut right_node = self.operand(&right)?;
+		let op = op.text().to_owned();
+		if let Some(tail) = &mut self.tail {
+			// go-jsonnet returns from a construct straight to the operator
+			// before it, which takes the tail if it binds as tightly as the
+			// tail's first operator. Otherwise, or after an ordinary operand,
+			// the tail goes on outwards and may still reach a looser operator
+			// beyond the next construct.
+			if !tail.handed_back
+				&& is_construct(&right)
+				&& precedence(tail.peek()) >= precedence(&op)
+			{
+				tail.handed_back = true;
+			}
+			if tail.handed_back {
+				right_node = tail.fold(right_node, precedence(&op));
+			}
+		}
+		if self.tail.as_ref().is_some_and(Tail::is_empty) {
+			self.tail = None;
+		}
+		Ok(Node::new(
+			Fodder::default(),
+			Expr::Binary {
+				left,
+				op_fodder,
+				op,
+				right: right_node,
+			},
+		))
 	}
 
 	fn expr_child(&mut self, children: &mut Children) -> Result<Node, Error> {
@@ -314,42 +597,8 @@ impl Converter {
 
 	fn base(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
 		let mut c = Children::of(node);
-		let expr = match node.kind() {
-			EXPR_BINARY => {
-				let left = self.expr_child(&mut c)?;
-				let op = c
-					.next()
-					.and_then(SyntaxElement::into_token)
-					.ok_or_else(|| {
-						Error::at(node.start(), "expected a binary operator".to_owned())
-					})?;
-				let op_fodder = self.fodder(&op);
-				let right = c.node()?;
-				if op.kind() == IN_KW && is_bare_super(&right) {
-					let super_kw = right
-						.descendants_with_tokens()
-						.find_map(|e| e.into_token().filter(|t| t.kind() == SUPER_KW))
-						.expect("checked by is_bare_super");
-					let super_fodder = self.fodder(&super_kw);
-					Expr::InSuper {
-						index: left,
-						in_fodder: op_fodder,
-						super_fodder,
-					}
-				} else {
-					match op.kind() {
-						NULL_COAELSE => return Err(unsupported(&op, "`??`")),
-						ERROR_NO_OPERATOR => return Err(unsupported(&op, "a missing operator")),
-						_ => {}
-					}
-					Expr::Binary {
-						left,
-						op_fodder,
-						op: op.text().to_owned(),
-						right: self.expr(&right)?,
-					}
-				}
-			}
+		match node.kind() {
+			EXPR_BINARY => self.binary(node),
 			EXPR_UNARY => {
 				let op = c
 					.next()
@@ -358,14 +607,23 @@ impl Converter {
 						Error::at(node.start(), "expected a unary operator".to_owned())
 					})?;
 				let fodder = self.fodder(&op);
-				let expr = self.expr_child(&mut c)?;
-				return Ok(Node::new(
+				let operand = c.node()?;
+				let expr = self.operand(&operand)?;
+				// Every binary operator binds looser than a unary one, so the
+				// whole tail goes to the enclosing expression.
+				if let Some(tail) = &mut self.tail {
+					if !is_construct(&operand) {
+						return Err(tail.unexpected());
+					}
+					tail.handed_back = true;
+				}
+				Ok(Node::new(
 					fodder,
 					Expr::Unary {
 						op: op.text().to_owned(),
 						expr,
 					},
-				));
+				))
 			}
 			EXPR_OBJ_EXTEND => {
 				// rowan binds `a {…}[i]` as `a ({…}[i])`; go-jsonnet as `(a {…})[i]`.
@@ -386,19 +644,19 @@ impl Converter {
 					})?;
 					result = self.suffix(result, &suffix)?;
 				}
-				return Ok(result);
+				Ok(result)
 			}
 			EXPR_PARENED => {
 				let fodder = self.fodder(&c.token(L_PAREN)?);
 				let inner = self.expr_child(&mut c)?;
 				let close_fodder = self.fodder(&c.token(R_PAREN)?);
-				return Ok(Node::new(
+				Ok(Node::new(
 					fodder,
 					Expr::Parens {
 						inner,
 						close_fodder,
 					},
-				));
+				))
 			}
 			EXPR_LITERAL => {
 				let token = c
@@ -413,38 +671,36 @@ impl Converter {
 					DOLLAR => "$",
 					_ => return Err(unexpected(Some(&token.into()), "a literal")),
 				};
-				return Ok(Node::new(self.fodder(&token), Expr::Keyword(keyword)));
+				Ok(Node::new(self.fodder(&token), Expr::Keyword(keyword)))
 			}
-			EXPR_STRING => {
-				return self.string(
-					&c.next()
-						.and_then(SyntaxElement::into_token)
-						.ok_or_else(|| Error::at(node.start(), "expected a string".to_owned()))?,
-				);
-			}
+			EXPR_STRING => self.string(
+				&c.next()
+					.and_then(SyntaxElement::into_token)
+					.ok_or_else(|| Error::at(node.start(), "expected a string".to_owned()))?,
+			),
 			EXPR_NUMBER => {
 				let token = c.token(FLOAT)?;
-				return Ok(Node::new(
+				Ok(Node::new(
 					self.fodder(&token),
 					// go-jsonnet's lexer drops the digit separators.
 					Expr::Number(match self.quirks {
 						Quirks::Go => token.text().replace('_', ""),
 						Quirks::Jrsonnet => token.text().to_owned(),
 					}),
-				));
+				))
 			}
 			EXPR_ARRAY => {
 				let fodder = self.fodder(&c.token(L_BRACK)?);
 				let (elements, trailing_comma) = self.comma_separated(&mut c)?;
 				let close_fodder = self.fodder(&c.token(R_BRACK)?);
-				return Ok(Node::new(
+				Ok(Node::new(
 					fodder,
 					Expr::Array {
 						elements,
 						trailing_comma,
 						close_fodder,
 					},
-				));
+				))
 			}
 			EXPR_ARRAY_COMP => {
 				let fodder = self.fodder(&c.token(L_BRACK)?);
@@ -455,7 +711,7 @@ impl Converter {
 				};
 				let spec = self.for_spec(&mut c)?;
 				let close_fodder = self.fodder(&c.token(R_BRACK)?);
-				return Ok(Node::new(
+				Ok(Node::new(
 					fodder,
 					Expr::ArrayComp {
 						body,
@@ -464,9 +720,9 @@ impl Converter {
 						spec,
 						close_fodder,
 					},
-				));
+				))
 			}
-			EXPR_OBJECT => return self.object(&c.node()?),
+			EXPR_OBJECT => self.object(&c.node()?),
 			EXPR_IMPORT => {
 				let keyword = c
 					.next()
@@ -491,25 +747,38 @@ impl Converter {
 					IMPORTBIN_KW => "importbin",
 					_ => "import",
 				};
-				return Ok(Node::new(fodder, Expr::Import { keyword, file }));
+				Ok(Node::new(fodder, Expr::Import { keyword, file }))
 			}
 			EXPR_VAR => {
 				let (fodder, name) = self.name(&c.node()?)?;
-				return Ok(Node::new(fodder, Expr::Var(name)));
+				Ok(Node::new(fodder, Expr::Var(name)))
 			}
 			EXPR_IF_THEN_ELSE => {
 				let fodder = self.fodder(&c.token(IF_KW)?);
 				let cond = self.expr_child(&mut c)?;
 				let then_fodder = self.fodder(&c.token(THEN_KW)?);
-				let branch_true = self.wrapped_expr(&c.node()?)?;
-				let branch_false = match c.eat(ELSE_KW) {
-					Some(else_kw) => {
-						let else_fodder = self.fodder(&else_kw.into_token().expect("token"));
-						Some((else_fodder, self.wrapped_expr(&c.node()?)?))
+				let branch_true = self.body(&Children::of(&c.node()?).node()?)?;
+				let mut branch_false = None;
+				if let Some(else_kw) = c.eat(ELSE_KW) {
+					let else_kw = else_kw.into_token().expect("token");
+					let else_fodder = self.fodder(&else_kw);
+					let body = Children::of(&c.node()?).node()?;
+					if self.tail.is_some() {
+						// go-jsonnet's `if` ended with the branch, so this
+						// `else` belongs to an enclosing one.
+						let tail = self.tail.take();
+						let body = self.expr(&body)?;
+						self.tail = tail;
+						self.dangling_else = Some((else_kw.start(), else_fodder, body));
+					} else {
+						branch_false = Some((else_fodder, self.body(&body)?));
 					}
-					None => None,
-				};
-				return Ok(Node::new(
+				} else if self.tail.is_none()
+					&& let Some((_, else_fodder, body)) = self.dangling_else.take()
+				{
+					branch_false = Some((else_fodder, body));
+				}
+				Ok(Node::new(
 					fodder,
 					Expr::Conditional {
 						cond,
@@ -517,22 +786,21 @@ impl Converter {
 						branch_true,
 						branch_false,
 					},
-				));
+				))
 			}
 			EXPR_FUNCTION => {
 				let fodder = self.fodder(&c.token(FUNCTION_KW)?);
 				let params = self.params(&c.node()?)?;
-				let body = self.expr_child(&mut c)?;
-				return Ok(Node::new(fodder, Expr::Function { params, body }));
+				let body = self.body(&c.node()?)?;
+				Ok(Node::new(fodder, Expr::Function { params, body }))
 			}
 			EXPR_ERROR => {
 				let fodder = self.fodder(&c.token(ERROR_KW)?);
-				let expr = self.expr_child(&mut c)?;
-				return Ok(Node::new(fodder, Expr::Error(expr)));
+				let expr = self.body(&c.node()?)?;
+				Ok(Node::new(fodder, Expr::Error(expr)))
 			}
-			_ => return Err(unexpected(Some(&node.clone().into()), "an expression")),
-		};
-		Ok(Node::new(Fodder::default(), expr))
+			_ => Err(unexpected(Some(&node.clone().into()), "an expression")),
+		}
 	}
 
 	/// The value of a bind or a field. rowan folds `f = function(x) body` into
@@ -547,7 +815,7 @@ impl Converter {
 		Ok(Node::new(fodder, Expr::Function { params, body }))
 	}
 
-	/// `TRUE_EXPR` and `FALSE_EXPR` wrap an ordinary `EXPR`.
+	/// `SLICE_DESC_END` and `SLICE_DESC_STEP` wrap an ordinary `EXPR`.
 	fn wrapped_expr(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
 		let inner = Children::of(node).node()?;
 		self.expr(&inner)

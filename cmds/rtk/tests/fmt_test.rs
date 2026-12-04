@@ -60,7 +60,10 @@ fn stage(tree: &[(&str, &str)]) -> tempfile::TempDir {
 }
 
 fn run_in(tree: &[(&str, &str)], binary: &str, args: &[&str], stdin: Option<&str>) -> Outcome {
-	let dir = stage(tree);
+	run_at(&stage(tree), binary, args, stdin)
+}
+
+fn run_at(dir: &tempfile::TempDir, binary: &str, args: &[&str], stdin: Option<&str>) -> Outcome {
 	let mut child = Command::new(binary)
 		.arg("fmt")
 		.args(args)
@@ -212,6 +215,49 @@ fn fmt_quirks_flag_overrides_tkrc(
 	let outcome = run_in(PROJECTS, env!("CARGO_BIN_EXE_rtk"), args, None);
 	assert_eq!(outcome.code, Some(0), "{outcome:?}");
 	assert_eq!(outcome.tree[path], expected.as_bytes());
+}
+
+#[test]
+fn fmt_leaves_a_project_lexically() {
+	let rtk = env!("CARGO_BIN_EXE_rtk");
+	let outcome = run_in(PROJECTS, rtk, &["jrsonnet/../loose.jsonnet"], None);
+	assert_eq!(outcome.code, Some(0), "{outcome:?}");
+	assert_eq!(outcome.tree["loose.jsonnet"], b"[1000]\n");
+}
+
+/// `link` points at `real/inner`. tk reads a directory as it is spelled but
+/// names what it finds lexically, so `link/..` lists `real` and then looks for
+/// `b.libsonnet` beside `link`, and fails; and a symlink to a directory is not
+/// followed at all unless it is spelled with a trailing slash. Failing, the
+/// two only differ in how they word it.
+#[cfg(unix)]
+#[rstest::rstest]
+#[case::symlinked_root(&["link"])]
+#[case::symlinked_root_with_slash(&["link/"])]
+#[case::parent_of_a_symlink(&["link/.."])]
+#[case::through_a_symlink(&["link/../inner"])]
+fn fmt_walks_symlinks_like_tk(#[case] args: &[&str]) {
+	let tree = [
+		("real/inner/a.jsonnet", "{a:1}"),
+		("real/b.libsonnet", "{b:1}"),
+		("inner/c.jsonnet", "{c:1}"),
+	];
+	let outcome = |binary| {
+		let dir = stage(&tree);
+		std::os::unix::fs::symlink("real/inner", dir.path().join("link")).unwrap();
+		let mut outcome = run_at(&dir, binary, args, None);
+		if outcome.code != Some(0) {
+			assert!(
+				outcome.stderr.to_lowercase().contains("no such file"),
+				"{outcome:?}"
+			);
+			outcome.stderr.clear();
+		}
+		outcome
+	};
+	let tk = outcome("tk");
+	let rtk = outcome(env!("CARGO_BIN_EXE_rtk"));
+	assert_eq!(tk, rtk, "rtk fmt {args:?}");
 }
 
 #[test]

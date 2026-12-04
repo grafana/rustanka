@@ -33,6 +33,10 @@ pub trait Pass {
 	}
 
 	fn visit(&mut self, node: &mut Node) {
+		crate::grow(|| self.visit_node(node));
+	}
+
+	fn visit_node(&mut self, node: &mut Node) {
 		self.node(node);
 		self.fodder(&mut node.fodder);
 		match &mut *node.kind {
@@ -281,13 +285,6 @@ pub trait Pass {
 		self.fodder(&mut field.op_fodder);
 		self.visit(&mut field.expr2);
 		self.fodder(&mut field.comma_fodder);
-	}
-}
-
-impl Node {
-	/// Takes the node out, leaving a placeholder behind.
-	fn take(&mut self) -> Self {
-		mem::replace(self, Self::new(Fodder::default(), Expr::Keyword("null")))
 	}
 }
 
@@ -550,7 +547,7 @@ impl Pass for FixParens {
 		let Expr::Parens {
 			inner: inner_inner,
 			close_fodder: mut inner_close,
-		} = *inner_parens.kind
+		} = inner_parens.take_kind()
 		else {
 			unreachable!("checked above");
 		};
@@ -582,7 +579,7 @@ impl Pass for RemovePlusObject {
 			mut op_fodder,
 			mut right,
 			..
-		} = *node.take().kind
+		} = node.take_kind()
 		else {
 			unreachable!("checked above");
 		};
@@ -750,8 +747,8 @@ struct ImportGroup(Vec<ImportElem>);
 
 impl ImportGroup {
 	/// `topLevelImport`.
-	fn top_level(mut self, local: Node, group_open_fodder: Fodder) -> Node {
-		let Expr::Local { binds, mut body } = *local.kind else {
+	fn top_level(mut self, mut local: Node, group_open_fodder: Fodder) -> Node {
+		let Expr::Local { binds, mut body } = local.take_kind() else {
 			unreachable!("only called on import locals");
 		};
 		let (mut adjacent, mut before_next) = split_fodder(body.open_fodder());

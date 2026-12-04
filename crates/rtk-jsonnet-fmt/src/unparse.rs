@@ -200,8 +200,12 @@ impl Unparser {
 		}
 	}
 
-	#[allow(clippy::too_many_lines)]
 	fn unparse(&mut self, node: &Node, crowded: bool) {
+		crate::grow(|| self.unparse_node(node, crowded));
+	}
+
+	#[allow(clippy::too_many_lines)]
+	fn unparse_node(&mut self, node: &Node, crowded: bool) {
 		if node.left_recursive().is_none() {
 			self.fill(&node.fodder, crowded, true);
 		}

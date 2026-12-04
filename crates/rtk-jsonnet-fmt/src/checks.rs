@@ -120,42 +120,118 @@ impl<'a> Checks<'a> {
 		Ok(())
 	}
 
-	/// go-jsonnet lexes a run of symbol characters as one operator, and winds a
-	/// run ending in `+ - ~ ! $` back to its first character. A bug in that
-	/// loop winds it back all the way, so `==-` lexes as `=`, `=`, `-`, and
-	/// `a==-1` fails to parse. jrsonnet lexes it as `==`, `-`.
+	/// go-jsonnet lexes operators differently from jrsonnet, and refuses
+	/// whatever it cuts into different tokens.
 	///
-	/// Splitting a run into single characters only parses where `::` is two
-	/// slice colons, as in `a[1::-1]`.
+	/// Its lexer takes a run of symbol characters as one operator, stopping
+	/// before any `/` and before `|||`. A run ending in `+ - ~ ! $` must be
+	/// wound back to keep it from swallowing a unary operator, but a bug winds
+	/// it back all the way, to its first character. So `==-` lexes as `=`,
+	/// `=`, `-` and `a==-1` fails to parse, while `$*1` lexes as the operator
+	/// `$*`. jrsonnet lexes those as `==`, `-` and `$`, `*`.
+	///
+	/// jrsonnet lexes a field's `+:::` one character at a time, where go
+	/// needs one token, and either is fine for a slice's `::`.
 	fn collapsed_operators(&self) -> Result<(), Error> {
 		let is_symbols =
 			|t: &SyntaxToken| t.text().bytes().all(|b| b"!$:~+-&|^=<>*/%".contains(&b));
 		let mut i = 0;
 		while i < self.tokens.len() {
-			let first = &self.tokens[i];
-			if !is_symbols(first) {
+			if !is_symbols(&self.tokens[i]) {
 				i += 1;
 				continue;
 			}
-			let mut last = i;
-			while let Some(next) = self.tokens.get(last + 1)
-				&& start(next) == end(&self.tokens[last])
+			let first = i;
+			while let Some(next) = self.tokens.get(i + 1)
+				&& start(next) == end(&self.tokens[i])
 				&& is_symbols(next)
 			{
-				last += 1;
+				i += 1;
 			}
-			let run = &self.source[start(first)..end(&self.tokens[last])];
-			let head = run.trim_end_matches(['+', '-', '~', '!', '$']);
-			let in_slice = first.parent().is_some_and(|p| p.kind() == SLICE_DESC);
-			if head.len() >= 2 && head.len() < run.len() && !(head == "::" && in_slice) {
+			let run = &self.tokens[first..=i];
+			i += 1;
+			let (run_start, run_end) = (start(&run[0]), end(&run[run.len() - 1]));
+
+			let mut ours = Self::operators(run);
+			let mut theirs = self.go_operators(run_start, run_end).flat_map(|(s, e)| {
+				let slice_colons = &self.source[s..e] == "::"
+					&& run.iter().any(|t| {
+						start(t) == s && t.parent().is_some_and(|p| p.kind() == SLICE_DESC)
+					});
+				let split = if slice_colons { s + 1 } else { e };
+				[(s, split), (split, e)].into_iter().filter(|(s, e)| s < e)
+			});
+			loop {
+				let (a, b) = (ours.next(), theirs.next());
+				if a == b {
+					if a.is_none() {
+						break;
+					}
+					continue;
+				}
+				let lexed: Vec<_> = self
+					.go_operators(run_start, run_end)
+					.map(|(s, e)| &self.source[s..e])
+					.collect();
 				return Err(Error::at(
-					start(first),
-					format!("go-jsonnet lexes {run:?} one character at a time"),
+					b.or(a).map_or(run_start, |(s, _)| s),
+					format!(
+						"go-jsonnet lexes {:?} as {}",
+						&self.source[run_start..run_end],
+						lexed.join(" "),
+					),
 				));
 			}
-			i = last + 1;
 		}
 		Ok(())
+	}
+
+	/// The spans of the operators go-jsonnet needs `run` to be: jrsonnet's
+	/// tokens, with a field's `+` and colons as one.
+	fn operators(run: &[SyntaxToken]) -> impl Iterator<Item = (usize, usize)> {
+		let visibility = |t: &SyntaxToken| {
+			t.parent()
+				.filter(|p| t.kind() == COLON && p.kind() == VISIBILITY)
+		};
+		let mut tokens = run.iter().peekable();
+		std::iter::from_fn(move || {
+			let token = tokens.next()?;
+			let mut group = visibility(token);
+			if group.is_none() && token.kind() == PLUS {
+				group = tokens.peek().and_then(|next| visibility(next));
+			}
+			let mut span = (start(token), end(token));
+			if let Some(group) = group {
+				while let Some(next) = tokens.next_if(|t| visibility(t).as_ref() == Some(&group)) {
+					span.1 = end(next);
+				}
+			}
+			Some(span)
+		})
+	}
+
+	/// The spans go-jsonnet's `lexSymbol` cuts `start..end`, a run of symbol
+	/// characters, into.
+	fn go_operators(&self, start: usize, end: usize) -> impl Iterator<Item = (usize, usize)> {
+		let bytes = self.source.as_bytes();
+		let mut at = start;
+		std::iter::from_fn(move || {
+			if at >= end {
+				return None;
+			}
+			let token = at;
+			at += 1;
+			while at < end
+				&& bytes[at] != b'/'
+				&& !(bytes[at] == b'|' && bytes.get(at + 1) == Some(&b'|'))
+			{
+				at += 1;
+			}
+			if at - token > 1 && matches!(bytes[at - 1], b'+' | b'-' | b'~' | b'!' | b'$') {
+				at = token + 1;
+			}
+			Some((token, at))
+		})
 	}
 }
 

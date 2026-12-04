@@ -273,8 +273,12 @@ impl FixIndentation {
 		fields.first().map_or(close_fodder, Field::open_fodder)
 	}
 
-	#[allow(clippy::too_many_lines)]
 	fn visit(&mut self, node: &mut Node, indent: Indent, crowded: bool) {
+		crate::grow(|| self.visit_node(node, indent, crowded));
+	}
+
+	#[allow(clippy::too_many_lines)]
+	fn visit_node(&mut self, node: &mut Node, indent: Indent, crowded: bool) {
 		let separate_token = node.left_recursive().is_none();
 		self.fill(&mut node.fodder, crowded, separate_token, indent.line_up);
 		match &mut *node.kind {
