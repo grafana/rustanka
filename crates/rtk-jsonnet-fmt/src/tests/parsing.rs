@@ -141,11 +141,8 @@ fn dangling_else_over_lines() {
 
 /// Each `else` goes to the innermost `if` whose then-branch has ended.
 #[rstest::rstest]
-#[ignore = "rtk diverges: gives the inner `else` to the outer `if` and vice versa"]
 #[case::middle_and_outer("if a then 0 + if b then 0 + if e then c in super + 1 else d else f")]
-#[ignore = "rtk diverges: gives the inner `else` to the outer `if` and vice versa"]
 #[case::middle_and_outer_bare("if a then if b then 0 + if e then c in super + 1 else d else f")]
-#[ignore = "rtk diverges: gives the inner `else` to the outer `if` and vice versa"]
 #[case::under_local(
 	"if a then 0 + if b then 0 + local x = 1; if e then c in super + 1 else d else f"
 )]
@@ -161,7 +158,6 @@ fn dangling_else_twice(#[case] input: &str) {
 #[case::one_else_too_many(
 	"if a then 0 + if b then 0 + if e then c in super + 1 else d else f else g"
 )]
-#[ignore = "rtk diverges: accepts it and drops `else d`"]
 #[case::bare_if_has_no_else_left("if a then 0 + if b then if e then c in super + 1 else d else f")]
 fn dangling_else_rejected(#[case] input: &str) {
 	rejects(Quirks::Go, input);
@@ -170,17 +166,14 @@ fn dangling_else_rejected(#[case] input: &str) {
 /// After `0 + error a in super`, a further `x in super` belongs to the
 /// expression around it: `((0 + error a in super) + b) in super`.
 #[rstest::rstest]
-#[ignore = "rtk diverges: refuses it, as jrsonnet reads `super + b in super`"]
 #[case::additive(
 	"0 + error a in super + b in super",
 	" 0 + error a in super + b in super\n"
 )]
-#[ignore = "rtk diverges: refuses it, as jrsonnet reads `super + b in super`"]
 #[case::under_multiplicative(
 	"0 * error a in super + b in super",
 	" 0 * error a in super + b in super\n"
 )]
-#[ignore = "rtk diverges: refuses it, as jrsonnet reads `super - 1 in super`"]
 #[case::literal(
 	"0 + error a in super - 1 in super",
 	" 0 + error a in super - 1 in super\n"
@@ -471,4 +464,37 @@ fn deep_constructs(#[case] open: &str, #[case] middle: &str, #[case] close: &str
 fn deep_suffixes(#[case] suffix: &str) {
 	let input = format!("a{}", suffix.repeat(2000));
 	check(&input, &format!("{input}\n"));
+}
+
+/// What a tail leaves where go-jsonnet's operators end: an operator binding
+/// tighter than the one before it goes on outwards, through any construct,
+/// as does what a construct in an operand or a dangling `else` leaves.
+#[rstest::rstest]
+#[case::through_two_constructs(
+	"!if a then -if a then c in super - if a then c in super % e",
+	"!if a then -if a then c in super - if a then c in super % e\n"
+)]
+#[case::from_a_dangling_else(
+	"0 % if a then + if a then c in super << 1 else c in super % e",
+	"0 % if a then +if a then c in super << 1 else c in super % e\n"
+)]
+#[case::from_an_else_under_unary(
+	"+ if a then -if a then (c in super) in super * e else -c in super - c",
+	"+if a then -if a then ( c in super) in super * e else -c in super - c\n"
+)]
+#[case::under_two_unaries("--local x = 1; c in super + e", "--local x = 1; c in super + e\n")]
+#[case::out_of_an_else_branch(
+	"if a then 0 - function() if a then c in super else 0 + local x = 1; c in super - c in super + c in super",
+	"if a then 0 - function() if a then c in super else 0 + local x = 1; c in super - c in super + c in super\n"
+)]
+#[case::as_loose_as_in(
+	"0 + error a in super + b in super < 1",
+	" 0 + error a in super + b in super < 1\n"
+)]
+#[case::in_super_again(
+	"-if a then 0 * c in super - c in super in super",
+	" -if a then 0 * c in super - c in super in super\n"
+)]
+fn tail_goes_on_outwards(#[case] input: &str, #[case] expected: &str) {
+	check(input, expected);
 }

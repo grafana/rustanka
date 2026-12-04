@@ -4,7 +4,10 @@
 //! work is reshaping: each fodder slot of the Go AST is the trivia before one
 //! particular token, and that is looked up by the token's offset.
 
-use std::collections::HashMap;
+use std::{
+	collections::{HashMap, VecDeque},
+	mem,
+};
 
 use jrsonnet_rowan_parser::{
 	AstNode, AstToken, SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken,
@@ -103,9 +106,18 @@ pub struct Converter {
 	/// What follows a `x in super` that jrsonnet parsed into it, while its
 	/// enclosing expressions are converted.
 	tail: Option<Tail>,
-	/// An `else` jrsonnet gave to an `if` that go-jsonnet ended before it,
-	/// with its offset, fodder and branch, for an enclosing `if` to take.
-	dangling_else: Option<(usize, Fodder, Node)>,
+	/// The `else`s jrsonnet gave to an `if` that go-jsonnet ended before
+	/// them, in source order, for enclosing `if`s to take.
+	dangling_elses: VecDeque<DanglingElse>,
+}
+
+/// An `else` waiting for an enclosing `if`, with what its branch leaves of
+/// a tail for whatever that `if` is part of.
+struct DanglingElse {
+	at: usize,
+	fodder: Fodder,
+	branch: Node,
+	tail: Option<Tail>,
 }
 
 /// The operators after `x in super`.
@@ -117,20 +129,31 @@ pub struct Converter {
 /// super - 1` is `(0 + error a in super) - 1`, but `a in super - 1` and `0 +
 /// (a in super - 1)` fail to parse.
 struct Tail {
-	/// In source order, so each binds no tighter than the one before.
+	/// In source order. jrsonnet's own come binding no tighter than the one
+	/// before, but an `in super` among them, or what a construct in an
+	/// operand left, need not.
 	ops: Vec<TailOp>,
 	/// How many `ops` have been attached already.
 	next: usize,
-	/// Whether an enclosing operator has taken the tail, so that every
-	/// remaining operator is a binary operator of the expression around it.
+	/// Whether an enclosing operator has taken the tail, so that its
+	/// operators are binary operators of the expression around it.
 	handed_back: bool,
+	/// The precedence of the last operator attached since then.
+	level: u8,
 }
 
 struct TailOp {
 	at: usize,
 	op_fodder: Fodder,
 	op: String,
-	right: Node,
+	right: TailRight,
+}
+
+/// What a tail's operator applies to what comes before it.
+enum TailRight {
+	Operand(Node),
+	/// `in super`, with the fodder before `super`.
+	Super(Fodder),
 }
 
 impl Tail {
@@ -142,25 +165,45 @@ impl Tail {
 		self.next == self.ops.len()
 	}
 
+	/// Adds the operators `other` has left, which follow these.
+	fn append(&mut self, mut other: Self) {
+		self.ops.extend(other.ops.drain(other.next..));
+	}
+
 	fn unexpected(&self) -> Error {
 		let op = &self.ops[self.next];
 		Error::at(op.at, format!("Did not expect: {:?}", op.op))
 	}
 
-	/// Attaches to `node` every operator binding tighter than `level`.
+	/// Attaches to `node` every operator binding tighter than `level`, up to
+	/// one binding tighter than the operator before it. go-jsonnet has left
+	/// that one's level behind, so it goes on outwards past the construct the
+	/// operators were taken by, as a tail no operator has taken.
 	fn fold(&mut self, mut node: Node, level: u8) -> Node {
 		while !self.is_empty() && precedence(self.peek()) < level {
+			if precedence(self.peek()) < self.level {
+				self.handed_back = false;
+				self.level = 0;
+				break;
+			}
+			self.level = precedence(self.peek());
 			let op = &mut self.ops[self.next];
 			self.next += 1;
-			node = Node::new(
-				Fodder::default(),
-				Expr::Binary {
+			let op_fodder = mem::take(&mut op.op_fodder);
+			let expr = match &mut op.right {
+				TailRight::Operand(right) => Expr::Binary {
 					left: node,
-					op_fodder: std::mem::take(&mut op.op_fodder),
-					op: std::mem::take(&mut op.op),
-					right: op.right.take(),
+					op_fodder,
+					op: mem::take(&mut op.op),
+					right: right.take(),
 				},
-			);
+				TailRight::Super(super_fodder) => Expr::InSuper {
+					index: node,
+					in_fodder: op_fodder,
+					super_fodder: mem::take(super_fodder),
+				},
+			};
+			node = Node::new(Fodder::default(), expr);
 		}
 		node
 	}
@@ -249,7 +292,7 @@ impl Converter {
 			fodders,
 			quirks,
 			tail: None,
-			dangling_else: None,
+			dangling_elses: VecDeque::new(),
 		};
 		let expr = file
 			.expr()
@@ -267,17 +310,19 @@ impl Converter {
 	/// Converts an `EXPR` (or an alias of one) wherever go-jsonnet parses a
 	/// whole expression of its own: nothing can follow it.
 	fn expr(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
-		let outer = self.dangling_else.take();
+		let outer = mem::take(&mut self.dangling_elses);
 		let node = self.operand(node)?;
-		let node = match self.tail.take() {
-			None => node,
-			Some(mut tail) if tail.handed_back => tail.fold(node, u8::MAX),
-			Some(tail) => return Err(tail.unexpected()),
-		};
-		if let Some((at, ..)) = self.dangling_else {
-			return Err(Error::at(at, "Did not expect: \"else\"".to_owned()));
+		let node = self.end_of_chain(node);
+		if let Some(tail) = self.tail.take() {
+			return Err(tail.unexpected());
 		}
-		self.dangling_else = outer;
+		if let Some(dangling) = self.dangling_elses.front() {
+			return Err(Error::at(
+				dangling.at,
+				"Did not expect: \"else\"".to_owned(),
+			));
+		}
+		self.dangling_elses = outer;
 		Ok(node)
 	}
 
@@ -286,13 +331,24 @@ impl Converter {
 	/// that belongs to whatever the construct is part of.
 	fn body(&mut self, node: &SyntaxNode) -> Result<Node, Error> {
 		let node = self.operand(node)?;
-		match self.tail.take() {
-			Some(mut tail) if tail.handed_back => Ok(tail.fold(node, u8::MAX)),
-			tail => {
-				self.tail = tail;
-				Ok(node)
-			}
+		Ok(self.end_of_chain(node))
+	}
+
+	/// Where go-jsonnet's operators end, at a construct's body or a whole
+	/// expression, attaches what was taken of a tail, leaving the rest.
+	fn end_of_chain(&mut self, node: Node) -> Node {
+		let Some(mut tail) = self.tail.take() else {
+			return node;
+		};
+		let node = if tail.handed_back {
+			tail.fold(node, u8::MAX)
+		} else {
+			node
+		};
+		if !tail.is_empty() {
+			self.tail = Some(tail);
 		}
+		node
 	}
 
 	/// Converts an `EXPR` that is part of a larger one, leaving any `Tail` it
@@ -345,13 +401,8 @@ impl Converter {
 		}
 		// The statements are a construct, and their binds are expressions of
 		// their own.
-		let tail = match self.tail.take() {
-			Some(mut tail) if tail.handed_back => {
-				result = tail.fold(result, u8::MAX);
-				None
-			}
-			tail => tail,
-		};
+		result = self.end_of_chain(result);
+		let tail = self.tail.take();
 		for stmt in stmts.iter().rev() {
 			result = self.stmt(stmt, result)?;
 		}
@@ -380,12 +431,21 @@ impl Converter {
 			if tail.handed_back {
 				return Err(unsupported(&op, "an operator after `in super`"));
 			}
-			tail.ops.push(TailOp {
-				at: op.start(),
-				op_fodder,
-				op: op.text().to_owned(),
-				right: self.expr(&right)?,
-			});
+			// A further `x in super` among them is go's `in super` applied to
+			// everything before it, followed by what jrsonnet applied to `super`.
+			if op.kind() == IN_KW
+				&& let Some((super_kw, spine)) = super_spine(&right)
+			{
+				tail.ops.push(TailOp {
+					at: op.start(),
+					op_fodder,
+					op: "in".to_owned(),
+					right: TailRight::Super(self.fodder(&super_kw)),
+				});
+				self.super_ops(&spine, &mut tail)?;
+			} else {
+				self.push_tail_op(&mut tail, &op, op_fodder, &right)?;
+			}
 			self.tail = Some(tail);
 			return Ok(left);
 		}
@@ -394,29 +454,15 @@ impl Converter {
 			&& let Some((super_kw, spine)) = super_spine(&right)
 		{
 			let super_fodder = self.fodder(&super_kw);
-			let mut ops = Vec::with_capacity(spine.len());
-			for binary in spine.iter().rev() {
-				let mut c = Children::of(binary);
-				c.node()?;
-				let op = c
-					.next()
-					.and_then(SyntaxElement::into_token)
-					.ok_or_else(|| {
-						Error::at(binary.start(), "expected a binary operator".to_owned())
-					})?;
-				ops.push(TailOp {
-					at: op.start(),
-					op_fodder: self.fodder(&op),
-					op: op.text().to_owned(),
-					right: self.expr(&c.node()?)?,
-				});
-			}
-			if !ops.is_empty() {
-				self.tail = Some(Tail {
-					ops,
-					next: 0,
-					handed_back: false,
-				});
+			let mut tail = Tail {
+				ops: Vec::with_capacity(spine.len()),
+				next: 0,
+				handed_back: false,
+				level: 0,
+			};
+			self.super_ops(&spine, &mut tail)?;
+			if !tail.is_empty() {
+				self.tail = Some(tail);
 			}
 			return Ok(Node::new(
 				Fodder::default(),
@@ -458,6 +504,47 @@ impl Converter {
 				right: right_node,
 			},
 		))
+	}
+
+	/// Adds to `tail` the operators jrsonnet applied to a `super`, from its
+	/// `super_spine`.
+	fn super_ops(&mut self, spine: &[SyntaxNode], tail: &mut Tail) -> Result<(), Error> {
+		for binary in spine.iter().rev() {
+			let mut c = Children::of(binary);
+			c.node()?;
+			let op = c
+				.next()
+				.and_then(SyntaxElement::into_token)
+				.ok_or_else(|| {
+					Error::at(binary.start(), "expected a binary operator".to_owned())
+				})?;
+			let op_fodder = self.fodder(&op);
+			self.push_tail_op(tail, &op, op_fodder, &c.node()?)?;
+		}
+		Ok(())
+	}
+
+	/// Adds an operator to `tail`. go-jsonnet parses its right operand as an
+	/// operand too, so a construct there can leave operators of its own,
+	/// which follow this one.
+	fn push_tail_op(
+		&mut self,
+		tail: &mut Tail,
+		op: &SyntaxToken,
+		op_fodder: Fodder,
+		right: &SyntaxNode,
+	) -> Result<(), Error> {
+		let right = self.operand(right)?;
+		tail.ops.push(TailOp {
+			at: op.start(),
+			op_fodder,
+			op: op.text().to_owned(),
+			right: TailRight::Operand(right),
+		});
+		if let Some(leftover) = self.tail.take() {
+			tail.append(leftover);
+		}
+		Ok(())
 	}
 
 	fn expr_child(&mut self, children: &mut Children) -> Result<Node, Error> {
@@ -612,7 +699,7 @@ impl Converter {
 				// Every binary operator binds looser than a unary one, so the
 				// whole tail goes to the enclosing expression.
 				if let Some(tail) = &mut self.tail {
-					if !is_construct(&operand) {
+					if !tail.handed_back && !is_construct(&operand) {
 						return Err(tail.unexpected());
 					}
 					tail.handed_back = true;
@@ -757,27 +844,45 @@ impl Converter {
 				let fodder = self.fodder(&c.token(IF_KW)?);
 				let cond = self.expr_child(&mut c)?;
 				let then_fodder = self.fodder(&c.token(THEN_KW)?);
+				let outer = mem::take(&mut self.dangling_elses);
 				let branch_true = self.body(&Children::of(&c.node()?).node()?)?;
+				// Where the branch left an operator, go-jsonnet's `if` ends
+				// before it with no `else`. Otherwise the first `else` after the
+				// branch is this `if`'s, and where jrsonnet gave that one to an
+				// `if` inside the branch, this `if`'s own goes further out.
 				let mut branch_false = None;
+				if self.tail.is_none()
+					&& let Some(dangling) = self.dangling_elses.pop_front()
+				{
+					branch_false = Some((dangling.fodder, dangling.branch));
+					self.tail = dangling.tail;
+				}
 				if let Some(else_kw) = c.eat(ELSE_KW) {
 					let else_kw = else_kw.into_token().expect("token");
-					let else_fodder = self.fodder(&else_kw);
+					let fodder = self.fodder(&else_kw);
 					let body = Children::of(&c.node()?).node()?;
-					if self.tail.is_some() {
-						// go-jsonnet's `if` ended with the branch, so this
-						// `else` belongs to an enclosing one.
+					if self.tail.is_some() || branch_false.is_some() {
+						// The branch is the `if`'s that takes this `else`, and
+						// so is what it leaves; and `else`s inside it come
+						// after this one.
 						let tail = self.tail.take();
-						let body = self.expr(&body)?;
+						let before = mem::take(&mut self.dangling_elses);
+						let branch = self.body(&body)?;
+						let inside = mem::replace(&mut self.dangling_elses, before);
+						self.dangling_elses.push_back(DanglingElse {
+							at: else_kw.start(),
+							fodder,
+							branch,
+							tail: self.tail.take(),
+						});
+						self.dangling_elses.extend(inside);
 						self.tail = tail;
-						self.dangling_else = Some((else_kw.start(), else_fodder, body));
 					} else {
-						branch_false = Some((else_fodder, self.body(&body)?));
+						branch_false = Some((fodder, self.body(&body)?));
 					}
-				} else if self.tail.is_none()
-					&& let Some((_, else_fodder, body)) = self.dangling_else.take()
-				{
-					branch_false = Some((else_fodder, body));
 				}
+				let inner = mem::replace(&mut self.dangling_elses, outer);
+				self.dangling_elses.extend(inner);
 				Ok(Node::new(
 					fodder,
 					Expr::Conditional {

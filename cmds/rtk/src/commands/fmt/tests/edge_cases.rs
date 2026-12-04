@@ -157,7 +157,6 @@ fn prefix_and_suffix_overlap_like_gobwas(
 #[case::star_alone_in_a_group("env/{*}/main.jsonnet", "env/main.jsonnet", true)]
 #[case::nested_in_an_alternative("{{env/*/main.jsonnet},x}", "env/main.jsonnet", true)]
 #[case::group_before_text("{env/*/main.jsonnet}x", "env/main.jsonnetx", true)]
-#[ignore = "rtk diverges: overlap is only reproduced where the group is the whole pattern"]
 fn prefix_and_suffix_overlap_in_a_partial_group(
 	#[case] pattern: &str,
 	#[case] path: &str,
@@ -168,7 +167,6 @@ fn prefix_and_suffix_overlap_in_a_partial_group(
 }
 
 #[test]
-#[ignore = "rtk diverges: gobwas matches nothing for text, then a group whose alternatives start with `*`"]
 fn group_of_star_alternatives_after_text() {
 	let glob = Exclude::compile("env/{*/main.jsonnet,x}").unwrap();
 	assert!(!glob.matches("env/x/main.jsonnet"));
@@ -202,7 +200,6 @@ fn empty_groups_match_like_gobwas(
 #[case::star_after_empty_alternatives_is_not_empty("{,}*a", "a", false)]
 #[case::two_empty_groups("{}{}*", "a", false)]
 #[case::two_empty_alternatives("{,}{,}*", "a", false)]
-#[ignore = "rtk diverges: gobwas's leading-empty-group rule is narrower than rtk's"]
 fn empty_groups_before_a_star_like_gobwas(
 	#[case] pattern: &str,
 	#[case] path: &str,

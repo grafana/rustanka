@@ -395,9 +395,12 @@ layout, `Quirks` chooses. Go's is the default, as `tk fmt`:
   follows is handed back to the enclosing operators, as go's precedence-climbing
   parser does, so `0 + error a in super - 1` is accepted and `x in super.y` is
   not. A binary operator is only taken by a frame of its own level, so an
-  operator tighter than the one before the construct is an error, and an `if`
-  whose then-branch leaves one ends there, giving its `else` to an enclosing
-  `if`. The converter carries this as a `Tail` and a dangling `else`;
+  operator tighter than the one before the construct goes on outwards past
+  the next one, and is an error only once nothing encloses it. An `if` whose
+  then-branch leaves an operator ends there, giving its `else` to an
+  enclosing `if`, along with whatever that `else`'s branch leaves in turn.
+  The converter carries this as a `Tail` and a queue of dangling `else`s in
+  source order, which each `if` claims from the front;
 - an operator run together with a unary one (`a==-1`, `a&&!b`, `{a::-1}`) is a
   parse error, through a go-jsonnet lexer bug that winds a symbol run ending in
   `+ - ~ ! $` back to its first character. The check lexes each run as go does
@@ -430,26 +433,40 @@ dies outright at around 100k.
 
 ### Excludes
 
-`--exclude` globs are gobwas/glob v0.2.3's syntax, ported rather than mapped
-onto a Rust glob crate: none of globset, glob, wildmatch, wax, fast-glob or
-glob-match can be configured to agree with it (`^` negating, `**/` matching
-nothing, unclosed `{` refused, `?` matching a byte). Patterns are accepted and
-refused as gobwas does, with its messages. Its matcher is not ported, but
-the bugs a real exclude can hit are reproduced:
+`--exclude` globs are gobwas/glob v0.2.3, ported whole in
+`cmds/rtk/src/commands/fmt/glob.rs` rather than mapped onto a Rust glob crate:
+none of globset, glob, wildmatch, wax, fast-glob or glob-match can be
+configured to agree with it (`^` negating, `**/` matching nothing, unclosed
+`{` refused, `?` matching a byte). The lexer, parser, compiler and matchers
+are all gobwas's, so patterns are refused with its messages and matched with
+its optimisations and their bugs. tk compiles without separators, so only
+those paths are ported, and `*` crosses `/`.
+
+Matching works on bytes decoded as Go decodes them, because gobwas counts
+runes in some places and bytes in others and slices wherever it lands. The
+bugs a real exclude can hit, all of which fall out of the port:
 
 - `PrefixSuffix`: text, `*`, text is checked as a prefix and a suffix that may
-  overlap, so `env/*/main.jsonnet` excludes `env/main.jsonnet`. This survives
-  inside a `{…}` and inside its alternatives, unless gobwas factors out a part
-  every alternative starts or ends with.
-- An empty `{}` makes the pattern match nothing, unless it is the whole
-  pattern or only empty groups come before a `*`.
-- U+FFFD is refused as `could not read rune`, being what Go reads invalid
-  UTF-8 as. A NUL cannot reach it from a command line.
-- Nesting is bounded by the regex crate's nest limit, raised to 4096.
+  overlap, so `env/*/main.jsonnet` excludes `env/main.jsonnet`. A group of one
+  alternative is collapsed into the pattern around it, so this survives
+  braces, unless the compiler factors out a part every alternative shares.
+- `AnyOf.Len` forgets an alternative without a length once another follows,
+  so `a{*,x}` only matches `a` and one more character.
+- An empty `{}` is `Nothing`: beside fixed-length text it panics, elsewhere it
+  mostly makes the pattern match nothing, and a `*` after it must take a
+  character.
+- Non-ASCII text glued to other fixed-length parts, as in `é?`, is cut
+  mid-character and never matches.
 
-What is left — non-ASCII text in fixed-length patterns, merged negated classes,
-the rest of what an empty `{}` does, and the patterns gobwas panics on — was
-measured against gobwas itself and left alone.
+**Where gobwas panics, the exclude does not match.** tk crashes there; the
+port reports a `Panic` instead, at the one place gobwas indexes out of range
+(`Row.matchAll`, for `a{}` or `a{`). U+FFFD is refused as `could not read
+rune`, being what Go reads invalid UTF-8 as, and a NUL is read as the end of
+input but cannot reach it from a command line. Nesting grows the stack with `stacker`,
+so it fails where gobwas does, at around a million braces.
+
+A harness comparing the port with gobwas itself over 12 million pattern and
+path pairs found no difference besides the panics.
 
 ### Walking
 

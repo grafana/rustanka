@@ -24,6 +24,8 @@ rayon = "1.10"
 rustc-hash.workspace = true
 walkdir = "2.5"
 regex = "1.10"
+smallvec.workspace = true
+stacker.workspace = true
 
 # jrsonnet dependencies for evaluation
 jrsonnet-evaluator.workspace = true

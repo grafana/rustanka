@@ -4794,6 +4794,8 @@ dependencies = [
  "serde",
  "serde-saphyr 2.1.1",
  "serde_json",
+ "smallvec",
+ "stacker",
  "tabwriter",
  "tempfile",
  "thiserror 2.0.18",
