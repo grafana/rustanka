@@ -364,12 +364,140 @@ Nothing loaded the file until this landed, so all four of its settings were
 inert. Reading it activates `disableNativeFunctions`, `maxStackDepth` and
 `jsonnetImplementation` as well as the version expectations.
 
+`spec.fmt.quirks` is rtk's own and only read by `rtk fmt` (see Formatting).
+
 Only `spec` is read, so `apiVersion`, `kind` and `metadata` may be omitted —
 deserializing `Rc` directly demanded a `metadata` it has no use for. And
 `--max-stack` lost its default of 500: a default was passed on every run and so
 always beat the depth a project asked for, which is why `maxStackDepth` could
 never take effect. Unset, the project's depth applies; failing that, the same 500
 tk uses.
+
+## Formatting
+
+`rtk fmt` writes what `tk fmt` writes, which is go-jsonnet v0.22.0's formatter
+with `formatter.DefaultOptions()`. That formatter is not width-based: it keeps
+the line breaks it is given and normalises everything else, so jrsonnet's own
+dprint-based formatter cannot be made to agree with it. `crates/rtk-jsonnet-fmt`
+reuses jrsonnet's lossless rowan parser instead of porting go-jsonnet's lexer
+and parser, rebuilds go's AST and comment "fodder" from the CST, and ports the
+passes, `FixIndentation` and the unparser line for line — bugs included. Its
+tests' expected outputs come from go-jsonnet itself; go's formatter is not
+idempotent (`FixParens` strips one level per run), so neither is this one.
+
+### Quirks
+
+Where go-jsonnet and jrsonnet disagree about the language rather than its
+layout, `Quirks` chooses. Go's is the default, as `tk fmt`:
+
+- digit separators are dropped (`1_000` becomes `1000`);
+- `x in super` ends at `super`, where jrsonnet reads `x in (super.y)`. Whatever
+  follows is handed back to the enclosing operators, as go's precedence-climbing
+  parser does, so `0 + error a in super - 1` is accepted and `x in super.y` is
+  not. A binary operator is only taken by a frame of its own level, so an
+  operator tighter than the one before the construct goes on outwards past
+  the next one, and is an error only once nothing encloses it. An `if` whose
+  then-branch leaves an operator ends there, giving its `else` to an
+  enclosing `if`, along with whatever that `else`'s branch leaves in turn.
+  The converter carries this as a `Tail` and a queue of dangling `else`s in
+  source order, which each `if` claims from the front;
+- an operator run together with a unary one (`a==-1`, `a&&!b`, `{a::-1}`) is a
+  parse error, through a go-jsonnet lexer bug that winds a symbol run ending in
+  `+ - ~ ! $` back to its first character. The check lexes each run as go does
+  and compares tokens, so `$*$`, `a[$:-1]`, `{a+::1}` and `a[1::-1]` survive it
+  and `$<0` and `{a+::-1}` do not.
+
+A project picks jrsonnet's with `spec.fmt.quirks: jrsonnet` in its `tkrc.yaml`,
+and `--quirks` overrides every project. tk fmt takes arbitrary paths, so the
+`tkrc.yaml` is the nearest one above each *file*, and stdin uses the working
+directory's. A file in no project, or one marked only by `jsonnetfile.json`, is
+formatted as tk would. A malformed `tkrc.yaml` fails the command, as it does
+everywhere else; its version expectations are not checked, since formatting
+evaluates nothing.
+
+What every implementation refuses is refused whatever the quirks: an
+unterminated `/*` and a computed import (`x + import 'a' + b`, which go parses
+as importing `'a' + b`).
+
+A project's `tkrc.yaml` is found lexically, as `JPath::resolve` finds one, so
+`project/../loose.jsonnet` belongs to no project.
+
+### Deep input
+
+The parser, the converter, the passes and the unparser all recurse on the
+tree's depth, so each recursion grows the stack with `stacker`, which jrsonnet
+already uses, and so does dropping a `Node`. Thousands of levels format; tens of
+thousands take seconds, all of it in rowan's `node_cache`, which re-hashes
+whole subtrees and is upstream's. tk itself is about as slow at that depth and
+dies outright at around 100k.
+
+### Excludes
+
+`--exclude` globs are gobwas/glob v0.2.3, ported whole in
+`cmds/rtk/src/commands/fmt/glob.rs` rather than mapped onto a Rust glob crate:
+none of globset, glob, wildmatch, wax, fast-glob or glob-match can be
+configured to agree with it (`^` negating, `**/` matching nothing, unclosed
+`{` refused, `?` matching a byte). The lexer, parser, compiler and matchers
+are all gobwas's, so patterns are refused with its messages and matched with
+its optimisations and their bugs. tk compiles without separators, so only
+those paths are ported, and `*` crosses `/`.
+
+Matching works on bytes decoded as Go decodes them, because gobwas counts
+runes in some places and bytes in others and slices wherever it lands. The
+bugs a real exclude can hit, all of which fall out of the port:
+
+- `PrefixSuffix`: text, `*`, text is checked as a prefix and a suffix that may
+  overlap, so `env/*/main.jsonnet` excludes `env/main.jsonnet`. A group of one
+  alternative is collapsed into the pattern around it, so this survives
+  braces, unless the compiler factors out a part every alternative shares.
+- `AnyOf.Len` forgets an alternative without a length once another follows,
+  so `a{*,x}` only matches `a` and one more character.
+- An empty `{}` is `Nothing`: beside fixed-length text it panics, elsewhere it
+  mostly makes the pattern match nothing, and a `*` after it must take a
+  character.
+- Non-ASCII text glued to other fixed-length parts, as in `é?`, is cut
+  mid-character and never matches.
+
+**Where gobwas panics, the exclude does not match.** tk crashes there; the
+port reports a `Panic` instead, at the one place gobwas indexes out of range
+(`Row.matchAll`, for `a{}` or `a{`). U+FFFD is refused as `could not read
+rune`, being what Go reads invalid UTF-8 as, and a NUL is read as the end of
+input but cannot reach it from a command line. Nesting grows the stack with `stacker`,
+so it fails where gobwas does, at around a million braces.
+
+A harness comparing the port with gobwas itself over 12 million pattern and
+path pairs found no difference besides the panics.
+
+### Walking
+
+`find_files` mirrors `filepath.WalkDir`. A named file is formatted whatever it
+is called. A directory is read as it is spelled, but what is found in it is
+named by `filepath.Join`, which cleans lexically, and walked by that name: so
+`link/..` lists the symlink's real parent and then looks for its entries beside
+`link`. A symlink to a directory is not followed unless spelled with a trailing
+slash, since WalkDir `Lstat`s its root.
+
+### Deliberate divergences
+
+- Only files that change are rewritten; tk rewrites every file it visits, so an
+  unwritable formatted file stops tk and not rtk.
+- Parse errors are worded as rtk words them.
+- Import sorting is stable, which only differs from go's `sort.Slice` for more
+  than 12 imports with equal keys.
+- `-e` is split on commas without pflag's CSV quoting.
+- Invalid UTF-8 inside a file is refused; go reads it as U+FFFD.
+- `|||-` followed by a whitespace-only line is formatted; tk panics.
+
+### The parser fixes this needed
+
+Two of the differences turned out to be bugs in the shared lexer and parsers,
+so fixing them changed what rtk *evaluates*, towards tk:
+
+- a lone `\r` ended a `//` or `#` comment, so `1 // c\r+ 2` evaluated to `3`
+  where tk, libjsonnet and jrsonnet's own peg parser give `1`;
+- unary operators bound looser than `*`, `/` and `%` in both the rowan parser
+  and `jrsonnet-ir-parser`, so `~1 * 2` was `~(1 * 2)`, `-3`, where everything
+  else gives `-4`.
 
 ## Performance and Memory
 
