@@ -30,7 +30,7 @@ pub const EXIT_CODE_NOT_FORMATTED: i32 = 16;
 pub struct FmtArgs {
 	/// Files or directories to format, or `-` for stdin
 	#[arg(required = true)]
-	pub paths: Vec<String>,
+	pub paths: Vec<PathBuf>,
 
 	/// Globs to exclude
 	#[arg(short = 'e', long, value_delimiter = ',', allow_hyphen_values = true, default_values_t = vec!["**/.*".to_string(), ".*".to_string(), "**/vendor/**".to_string(), "vendor/**".to_string()])]
@@ -57,7 +57,7 @@ pub struct FmtArgs {
 /// Run the fmt command, returning the exit code.
 pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 	let mut quirks = ProjectQuirks::new(args.quirks);
-	if args.paths == ["-"] {
+	if args.paths.len() == 1 && args.paths[0].as_os_str() == "-" {
 		let quirks = quirks.for_directory(Path::new("."))?;
 		return format_stdin(args.test, quirks, writer);
 	}
@@ -74,21 +74,26 @@ pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 
 	let mut changed = Vec::new();
 	for path in &paths {
-		let content = fs::read_to_string(path).with_context(|| format!("reading {path}"))?;
-		let quirks = quirks.for_file(Path::new(path))?;
+		let content =
+			fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+		let quirks = quirks.for_file(path)?;
 		let formatted = format(path, &content, quirks)?;
 		let is_changed = content != formatted;
 		if args.verbose {
-			writeln!(writer, "{} {path}", if is_changed { "fmt" } else { "ok " })?;
+			writer.write_all(if is_changed { b"fmt " } else { b"ok  " })?;
+			writer.write_all(path.as_os_str().as_encoded_bytes())?;
+			writeln!(writer)?;
 		}
 		if args.test {
 		} else if args.stdout {
-			write!(writer, "// {path}\n{formatted}")?;
+			writer.write_all(b"// ")?;
+			writer.write_all(path.as_os_str().as_encoded_bytes())?;
+			write!(writer, "\n{formatted}")?;
 			writer.flush()?;
 			eprintln!();
 		} else if is_changed {
 			// tk rewrites every file; only a changed one is worth touching.
-			fs::write(path, &formatted).with_context(|| format!("writing {path}"))?;
+			fs::write(path, &formatted).with_context(|| format!("writing {}", path.display()))?;
 		}
 		if is_changed {
 			changed.push(path);
@@ -102,7 +107,9 @@ pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 	if args.test && !changed.is_empty() {
 		eprintln!("The following files are not properly formatted:");
 		for path in changed {
-			eprintln!("{path}");
+			let mut stderr = std::io::stderr().lock();
+			stderr.write_all(path.as_os_str().as_encoded_bytes())?;
+			writeln!(stderr)?;
 		}
 		return Ok(EXIT_CODE_NOT_FORMATTED);
 	}
@@ -117,7 +124,7 @@ pub fn run<W: Write>(args: FmtArgs, mut writer: W) -> Result<i32> {
 fn format_stdin<W: Write>(test: bool, quirks: Quirks, mut writer: W) -> Result<i32> {
 	let mut content = String::new();
 	std::io::stdin().read_to_string(&mut content)?;
-	let formatted = format("<stdin>", &content, quirks)?;
+	let formatted = format(Path::new("<stdin>"), &content, quirks)?;
 	write!(writer, "{formatted}")?;
 	writer.flush()?;
 	Ok(if test && content != formatted {
@@ -127,8 +134,9 @@ fn format_stdin<W: Write>(test: bool, quirks: Quirks, mut writer: W) -> Result<i
 	})
 }
 
-fn format(name: &str, content: &str, quirks: Quirks) -> Result<String> {
-	rtk_jsonnet_fmt::format(content, quirks).map_err(|e| anyhow!("{}", e.display(name, content)))
+fn format(name: &Path, content: &str, quirks: Quirks) -> Result<String> {
+	rtk_jsonnet_fmt::format(content, quirks)
+		.map_err(|e| anyhow!("{}", e.display(&name.to_string_lossy(), content)))
 }
 
 /// The quirks each file is formatted with: the command line's if it named
@@ -193,12 +201,13 @@ impl ProjectQuirks {
 /// tk's `jsonnet.FindFiles`: a file is taken as named, whatever it is called;
 /// a directory is walked in lexical order for `.jsonnet` and `.libsonnet`
 /// files whose path no exclude matches.
-fn find_files(target: &str, excludes: &[Exclude]) -> Result<Vec<String>> {
-	let metadata = fs::metadata(target).with_context(|| format!("stat {target}"))?;
+fn find_files(target: &Path, excludes: &[Exclude]) -> Result<Vec<PathBuf>> {
+	let metadata = fs::metadata(target).with_context(|| format!("stat {}", target.display()))?;
 	if metadata.is_file() {
 		return Ok(vec![target.to_owned()]);
 	}
-	let root = fs::symlink_metadata(target).with_context(|| format!("lstat {target}"))?;
+	let root =
+		fs::symlink_metadata(target).with_context(|| format!("lstat {}", target.display()))?;
 	let mut walk = Walk {
 		excludes,
 		files: Vec::new(),
@@ -218,32 +227,31 @@ fn find_files(target: &str, excludes: &[Exclude]) -> Result<Vec<String>> {
 /// `./dir`.
 struct Walk<'a> {
 	excludes: &'a [Exclude<'a>],
-	files: Vec<String>,
+	files: Vec<PathBuf>,
 }
 
 impl Walk<'_> {
 	/// Reads `directory`, whose entries are spelled below `clean`, its
 	/// cleaned path.
-	fn directory(&mut self, directory: &str, clean: &str) -> Result<()> {
+	fn directory(&mut self, directory: &Path, clean: &Path) -> Result<()> {
 		let mut entries = fs::read_dir(directory)
 			.and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
-			.with_context(|| format!("open {directory}"))?;
+			.with_context(|| format!("open {}", directory.display()))?;
 		entries.sort_by_key(fs::DirEntry::file_name);
 		for entry in entries {
 			let name = entry.file_name();
-			let name = name.to_string_lossy();
 			let is_dir = entry
 				.file_type()
-				.with_context(|| format!("lstat {clean}/{name}"))?
+				.with_context(|| format!("lstat {}", clean.join(&name).display()))?
 				.is_dir();
-			if !is_dir && !is_jsonnet(&name) {
+			if !is_dir && !is_jsonnet(name.as_encoded_bytes()) {
 				continue;
 			}
 			// `clean` and a name are clean when joined, but for `.` and `/`.
-			let path = match clean {
-				"." => name.into_owned(),
-				"/" => format!("/{name}"),
-				_ => format!("{clean}/{name}"),
+			let path = if clean == Path::new(".") {
+				PathBuf::from(name)
+			} else {
+				clean.join(name)
 			};
 			if is_dir {
 				self.directory(&path, &path)?;
@@ -254,34 +262,32 @@ impl Walk<'_> {
 		Ok(())
 	}
 
-	fn file(&mut self, path: Cow<'_, str>) {
-		let name = path.rsplit('/').next().unwrap_or(&path);
-		if is_jsonnet(name) && !self.excludes.iter().any(|e| e.matches(&path)) {
+	fn file(&mut self, path: Cow<'_, Path>) {
+		let bytes = path.as_os_str().as_encoded_bytes();
+		if is_jsonnet(bytes) && !self.excludes.iter().any(|e| e.matches(bytes)) {
 			self.files.push(path.into_owned());
 		}
 	}
 }
 
 /// `filepath.Ext` is `.jsonnet` or `.libsonnet`.
-fn is_jsonnet(name: &str) -> bool {
-	matches!(
-		name.rfind('.').map(|i| &name[i..]),
-		Some(".jsonnet" | ".libsonnet")
-	)
+fn is_jsonnet(name: &[u8]) -> bool {
+	name.ends_with(b".jsonnet") || name.ends_with(b".libsonnet")
 }
 
 /// Go's `filepath.Clean`, which is how `filepath.WalkDir` spells the paths it
 /// visits below the root. A path that is already clean is returned as it is.
-fn clean(path: &str) -> Cow<'_, str> {
-	let rooted = path.starts_with('/');
-	let segments = if rooted { &path[1..] } else { path };
+fn clean(path: &Path) -> Cow<'_, Path> {
+	let bytes = path.as_os_str().as_encoded_bytes();
+	let rooted = bytes.starts_with(b"/");
+	let segments = if rooted { &bytes[1..] } else { bytes };
 	let mut parents = !rooted;
-	let is_clean = path == "/"
-		|| path == "."
+	let is_clean = bytes == b"/"
+		|| bytes == b"."
 		|| (!segments.is_empty()
-			&& segments.split('/').all(|part| match part {
-				"" | "." => false,
-				".." => parents,
+			&& segments.split(|&b| b == b'/').all(|part| match part {
+				b"" | b"." => false,
+				b".." => parents,
 				_ => {
 					parents = false;
 					true
@@ -291,23 +297,22 @@ fn clean(path: &str) -> Cow<'_, str> {
 		return Cow::Borrowed(path);
 	}
 
-	let mut parts: Vec<&str> = Vec::new();
-	for part in path.split('/') {
-		match part {
-			"" | "." => {}
-			".." if parts.last().is_some_and(|p| *p != "..") => {
-				parts.pop();
+	let mut result = PathBuf::new();
+	for component in path.components() {
+		use std::path::Component;
+		match component {
+			Component::CurDir => {}
+			Component::ParentDir if result.file_name().is_some() => {
+				result.pop();
 			}
-			".." if rooted => {}
-			part => parts.push(part),
+			Component::ParentDir if result.has_root() && result.parent().is_none() => {}
+			part => result.push(part.as_os_str()),
 		}
 	}
-	let joined = parts.join("/");
-	Cow::Owned(match (rooted, joined.is_empty()) {
-		(true, _) => format!("/{joined}"),
-		(false, true) => ".".to_owned(),
-		(false, false) => joined,
-	})
+	if result.as_os_str().is_empty() {
+		result.push(".");
+	}
+	Cow::Owned(result)
 }
 
 #[cfg(test)]
@@ -423,15 +428,18 @@ mod tests {
 
 	#[test]
 	fn walked_paths_are_cleaned_like_go() {
-		assert_eq!(clean("./a/b.jsonnet"), "a/b.jsonnet");
-		assert_eq!(clean("a//b/../c.jsonnet"), "a/c.jsonnet");
-		assert_eq!(clean("../x/./y"), "../x/y");
-		assert_eq!(clean("/../a"), "/a");
-		assert_eq!(clean("a/"), "a");
-		assert_eq!(clean(""), ".");
+		assert_eq!(clean(Path::new("./a/b.jsonnet")).as_os_str(), "a/b.jsonnet");
+		assert_eq!(
+			clean(Path::new("a//b/../c.jsonnet")).as_os_str(),
+			"a/c.jsonnet"
+		);
+		assert_eq!(clean(Path::new("../x/./y")).as_os_str(), "../x/y");
+		assert_eq!(clean(Path::new("/../a")).as_os_str(), "/a");
+		assert_eq!(clean(Path::new("a/")).as_os_str(), "a");
+		assert_eq!(clean(Path::new("")).as_os_str(), ".");
 		for clean_already in [".", "/", "a/b", "../../a", "/a/b"] {
 			assert!(
-				matches!(clean(clean_already), Cow::Borrowed(p) if p == clean_already),
+				matches!(clean(Path::new(clean_already)), Cow::Borrowed(p) if p == Path::new(clean_already)),
 				"{clean_already:?}"
 			);
 		}

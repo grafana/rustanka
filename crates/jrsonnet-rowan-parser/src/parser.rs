@@ -174,12 +174,13 @@ impl Parser {
 		assert_ne!(self.offset, self.kinds.len(), "already at end");
 		self.events.push(Event::Token { kind });
 		self.offset += 1;
+		self.steps.set(0);
 		self.clear_expected_syntaxes();
 	}
 	fn step(&self) {
 		use std::fmt::Write;
 		let steps = self.steps.get();
-		if steps >= 15_000_000 {
+		if steps >= 100_000 {
 			let mut out = "seems like parsing is stuck".to_owned();
 			{
 				let last = 20;
@@ -594,7 +595,11 @@ fn param(p: &mut Parser) {
 }
 fn params_desc(p: &mut Parser) -> CompletedMarker {
 	let m = p.start();
-	p.bump_assert(T!['(']);
+	if !p.at(T!['(']) {
+		p.error_with_no_skip();
+		return m.complete(p, PARAMS_DESC);
+	}
+	p.bump();
 
 	loop {
 		if p.at(T![')']) {

@@ -6,6 +6,7 @@
 
 use std::{
 	collections::{HashMap, VecDeque},
+	hash::{BuildHasher, Hash, RandomState},
 	mem,
 };
 
@@ -21,6 +22,31 @@ use SyntaxKind::*;
 /// An `assert`: the keyword's fodder, the condition, and the colon's fodder
 /// with the message when there is one.
 type Assertion = (Fodder, Node, Option<(Fodder, Node)>);
+
+/// Keys live in the growing AST vector. Indexing their positions lets each
+/// lookup borrow its key without cloning names or borrowing across a push.
+#[derive(Default)]
+struct NameSet {
+	hashes: RandomState,
+	indices: hashbrown::HashTable<usize>,
+}
+
+impl NameSet {
+	fn insert<K: Hash + Eq>(&mut self, index: usize, key: K, key_at: impl Fn(usize) -> K) -> bool {
+		let hash = self.hashes.hash_one(&key);
+		match self.indices.entry(
+			hash,
+			|&i| key_at(i) == key,
+			|&i| self.hashes.hash_one(key_at(i)),
+		) {
+			hashbrown::hash_table::Entry::Occupied(_) => false,
+			hashbrown::hash_table::Entry::Vacant(slot) => {
+				slot.insert(index);
+				true
+			}
+		}
+	}
+}
 
 /// The significant (non-trivia) direct children of a node.
 struct Children {
@@ -569,6 +595,7 @@ impl Converter {
 		}
 		let fodder = self.fodder(&children.token(LOCAL_KW)?);
 		let mut binds: Vec<Bind> = Vec::new();
+		let mut names = NameSet::default();
 		loop {
 			let bind = children.node()?;
 			let delim = match children.next() {
@@ -578,7 +605,9 @@ impl Converter {
 			let close_fodder = self.fodder(&delim);
 			let bind_node = bind;
 			let bind = self.bind(&bind_node, close_fodder)?;
-			if binds.iter().any(|b| b.variable == bind.variable) {
+			if !names.insert(binds.len(), bind.variable.as_str(), |i| {
+				binds[i].variable.as_str()
+			}) {
 				return Err(Error::at(
 					bind_node.start(),
 					format!("Duplicate local var: {}", bind.variable),
@@ -1143,6 +1172,7 @@ impl Converter {
 		let mut c = Children::of(body);
 		let fodder = self.fodder(&c.token(L_BRACE)?);
 		let mut fields: Vec<Field> = Vec::new();
+		let mut names = NameSet::default();
 		let mut trailing_comma = false;
 		while matches!(
 			c.peek_kind(),
@@ -1150,17 +1180,11 @@ impl Converter {
 		) {
 			let member = c.node()?;
 			let mut field = self.field(&member)?;
-			if let Some(duplicate) = field.literal_name().filter(|name| {
-				fields.iter().any(|f| {
-					f.literal_name() == Some(name)
-						&& (f.kind == FieldKind::Local) == (field.kind == FieldKind::Local)
-				})
-			}) {
-				let what = if field.kind == FieldKind::Local {
-					"local var"
-				} else {
-					"field"
-				};
+			let key = field.literal_key();
+			if let Some((local, duplicate)) = key
+				&& !names.insert(fields.len(), key, |i| fields[i].literal_key())
+			{
+				let what = if local { "local var" } else { "field" };
 				return Err(Error::at(
 					member.start(),
 					format!("Duplicate {what}: {duplicate}"),
@@ -1342,15 +1366,16 @@ fn is_super(base: &SyntaxNode) -> bool {
 impl Field {
 	/// The name a duplicate is detected by: an object local's variable, or a
 	/// field's name as written, quotes and escapes aside.
-	fn literal_name(&self) -> Option<&str> {
+	fn literal_key(&self) -> Option<(bool, &str)> {
 		match self.kind {
 			FieldKind::Local | FieldKind::Id => self.id.as_deref(),
 			FieldKind::Str => match self.expr1.as_ref().map(|e| &*e.kind) {
-				Some(Expr::String(s)) => Some(&s.value),
+				Some(Expr::String(s)) => Some(s.value.as_str()),
 				_ => None,
 			},
 			FieldKind::Expr | FieldKind::Assert => None,
 		}
+		.map(|name| (self.kind == FieldKind::Local, name))
 	}
 }
 

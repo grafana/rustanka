@@ -643,3 +643,37 @@ fn fmt_refuses_unknown_quirks() {
 	assert_eq!(outcome.code, Some(2), "{outcome:?}");
 	assert_eq!(outcome.tree["dirty.jsonnet"], b"{a:1}");
 }
+
+#[cfg(unix)]
+#[test]
+fn walks_and_reports_non_utf8_paths() {
+	use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+	let dir = tempfile::tempdir().unwrap();
+	let path = |bytes: &[u8]| dir.path().join(OsStr::from_bytes(bytes));
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_rtk"))
+			.arg("fmt")
+			.args(args)
+			.current_dir(dir.path())
+			.output()
+			.unwrap()
+	};
+	fs::create_dir(path(b"d\xff")).unwrap();
+	for name in [b"caf\xe9.jsonnet".as_slice(), b"d\xff/a.jsonnet"] {
+		fs::write(path(name), "[1,2]").unwrap();
+	}
+	assert!(run(&["."]).status.success());
+	for name in [b"caf\xe9.jsonnet".as_slice(), b"d\xff/a.jsonnet"] {
+		assert_eq!(fs::read(path(name)).unwrap(), b"[1, 2]\n");
+	}
+
+	fs::write(path(b"\xff.jsonnet"), "[1,2]").unwrap();
+	fs::write(path("�.jsonnet".as_bytes()), "[1, 2]\n").unwrap();
+	let output = run(&["--test", "."]);
+	assert_eq!(output.status.code(), Some(16));
+	assert_eq!(
+		output.stderr,
+		b"The following files are not properly formatted:\n\xff.jsonnet\n"
+	);
+}

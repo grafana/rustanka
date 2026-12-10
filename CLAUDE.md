@@ -412,8 +412,9 @@ and `--quirks` overrides every project. tk fmt takes arbitrary paths, so the
 `tkrc.yaml` is the nearest one above each *file*, and stdin uses the working
 directory's. A file in no project, or one marked only by `jsonnetfile.json`, is
 formatted as tk would. A malformed `tkrc.yaml` fails the command, as it does
-everywhere else; its version expectations are not checked, since formatting
-evaluates nothing.
+everywhere else, unless `--quirks` is given, since then no `tkrc.yaml` is read
+at all; its version expectations are never checked, since formatting evaluates
+nothing.
 
 What every implementation refuses is refused whatever the quirks: an
 unterminated `/*` and a computed import (`x + import 'a' + b`, which go parses
@@ -481,6 +482,8 @@ slash, since WalkDir `Lstat`s its root.
 
 - Only files that change are rewritten; tk rewrites every file it visits, so an
   unwritable formatted file stops tk and not rtk.
+- A usage error (no paths, an unknown flag) exits 2, as clap does for every rtk
+  command; tk exits 1.
 - Parse errors are worded as rtk words them.
 - Import sorting is stable, which only differs from go's `sort.Slice` for more
   than 12 imports with equal keys.

@@ -9,6 +9,7 @@ version.workspace = true
 publish = false
 
 [dependencies]
+hashbrown.workspace = true
 jrsonnet-rowan-parser.workspace = true
 stacker.workspace = true
 

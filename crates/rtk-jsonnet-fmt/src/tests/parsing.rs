@@ -498,3 +498,35 @@ fn deep_suffixes(#[case] suffix: &str) {
 fn tail_goes_on_outwards(#[case] input: &str, #[case] expected: &str) {
 	check(input, expected);
 }
+
+#[rstest::rstest]
+#[case::standalone("function")]
+#[case::local_binding("local f = function; f")]
+#[case::object_field("{ f: function }")]
+fn function_requires_parameter_list(#[case] input: &str) {
+	for quirks in [Quirks::Go, Quirks::Jrsonnet] {
+		rejects(quirks, input);
+	}
+}
+
+#[test]
+fn first_repeated_literal_field() {
+	let input = "{ a: 0, b: 0, local b = 1, ['b']: 0, 'b': 1, a: 2 }";
+	let error = crate::format(input, Quirks::Go).unwrap_err();
+	assert_eq!(error.offset, input.find("'b':").unwrap());
+	assert_eq!(error.message, "Duplicate field: b");
+}
+
+#[test]
+fn large_literal_object() {
+	use std::fmt::Write;
+	let mut input = String::from("{\n");
+	for i in 0..50_000 {
+		writeln!(input, "  field{i}: 0,").unwrap();
+	}
+	input.push_str("}\n");
+	let start = std::time::Instant::now();
+	check(&input, &input);
+	let elapsed = start.elapsed();
+	assert!(elapsed.as_secs() < 15, "formatting took {elapsed:?}");
+}

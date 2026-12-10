@@ -1644,3 +1644,15 @@ fn trailing_whitespace() {
 ",
 	);
 }
+
+#[test]
+fn long_import_chain() {
+	use std::fmt::Write;
+
+	let mut input = String::new();
+	for i in 0..50_000 {
+		writeln!(input, "local x{i} = import 'a';").unwrap();
+	}
+	input.push_str("1\n");
+	check(&input, &input);
+}

@@ -5,6 +5,13 @@ use hi_doc::{Formatting, SnippetBuilder, Text};
 
 use crate::{AstNode, parse};
 
+#[test]
+fn large_flat_array() {
+	let input = format!("[{}]", "0,".repeat(1_000_000));
+	let (_, errors) = parse(&input);
+	assert!(errors.is_empty(), "{errors:?}");
+}
+
 fn process(text: &str) -> String {
 	use std::fmt::Write;
 	let mut out = String::new();

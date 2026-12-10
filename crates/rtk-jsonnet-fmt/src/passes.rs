@@ -716,7 +716,7 @@ pub fn sort_imports(root: &mut Node) {
 	if is_import_local(root) {
 		let open = root.open_fodder().clone();
 		let local = root.take();
-		*root = ImportGroup::default().top_level(local, open);
+		*root = ImportGroup::top_level(local, open);
 	}
 }
 
@@ -747,38 +747,48 @@ struct ImportGroup(Vec<ImportElem>);
 
 impl ImportGroup {
 	/// `topLevelImport`.
-	fn top_level(mut self, mut local: Node, group_open_fodder: Fodder) -> Node {
-		let Expr::Local { binds, mut body } = local.take_kind() else {
-			unreachable!("only called on import locals");
-		};
-		let (mut adjacent, mut before_next) = split_fodder(body.open_fodder());
-		adjacent.ensure_clean_newline();
-		self.extract(binds, adjacent);
-		if !group_ends_after(&body) {
-			return self.top_level(body, group_open_fodder);
-		}
+	fn top_level(mut local: Node, mut group_open_fodder: Fodder) -> Node {
+		let mut groups = Vec::new();
+		let mut group = Self::default();
+		let mut body = loop {
+			let Expr::Local { binds, mut body } = local.take_kind() else {
+				unreachable!("only called on import locals");
+			};
+			let (mut adjacent, mut before_next) = split_fodder(body.open_fodder());
+			adjacent.ensure_clean_newline();
+			group.extract(binds, adjacent);
+			if !group_ends_after(&body) {
+				local = body;
+				continue;
+			}
 
-		// go-jsonnet's `sort.Slice` is an insertion sort, and so stable, for
-		// groups of up to 12 imports.
-		let names: std::collections::HashSet<_> = self.0.iter().map(|e| &e.bind.variable).collect();
-		if names.len() == self.0.len() {
-			self.0.sort_by(|a, b| a.key.cmp(&b.key));
-		}
-		before_next.ensure_clean_newline();
-		let after_group = self
-			.0
-			.last()
-			.expect("a group is never empty")
-			.adjacent_fodder
-			.clone();
-		let next_open_fodder = after_group.concat(before_next);
-		let body_after_group = if is_import_local(&body) {
-			Self::default().top_level(body, next_open_fodder)
-		} else {
-			*body.open_fodder_mut() = next_open_fodder;
-			body
+			// go-jsonnet's `sort.Slice` is an insertion sort, and so stable, for
+			// groups of up to 12 imports.
+			let names: std::collections::HashSet<_> =
+				group.0.iter().map(|e| &e.bind.variable).collect();
+			if names.len() == group.0.len() {
+				group.0.sort_by(|a, b| a.key.cmp(&b.key));
+			}
+			before_next.ensure_clean_newline();
+			let after_group = group
+				.0
+				.last()
+				.expect("a group is never empty")
+				.adjacent_fodder
+				.clone();
+			let next_open_fodder = after_group.concat(before_next);
+			groups.push((mem::take(&mut group), group_open_fodder));
+			if !is_import_local(&body) {
+				*body.open_fodder_mut() = next_open_fodder;
+				break body;
+			}
+			local = body;
+			group_open_fodder = next_open_fodder;
 		};
-		self.build(body_after_group, group_open_fodder)
+		for (group, open) in groups.into_iter().rev() {
+			body = group.build(body, open);
+		}
+		body
 	}
 
 	/// `extractImportElems`.

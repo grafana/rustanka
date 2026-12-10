@@ -54,11 +54,12 @@ impl<'a> Exclude<'a> {
 		})
 	}
 
-	pub(super) fn matches(&self, path: &str) -> bool {
+	pub(super) fn matches(&self, path: impl AsRef<[u8]>) -> bool {
+		let path = path.as_ref();
 		match self {
-			Self::Literal(literal) => literal == path,
+			Self::Literal(literal) => literal.as_bytes() == path,
 			// tk would crash where gobwas panics; matching nothing is kinder.
-			Self::Glob(matcher) => matcher.matches(path.as_bytes()).unwrap_or(false),
+			Self::Glob(matcher) => matcher.matches(path).unwrap_or(false),
 		}
 	}
 }
