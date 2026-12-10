@@ -342,16 +342,7 @@ impl Evaluator {
 			.map(JsonentImplementationOrConfig::implementation)
 			.cloned()
 			.unwrap_or_default();
-		let emulate_binary = matches!(requested, JsonnetImplementation::Binary(_))
-			&& requested.emulates_jrsonnet()
-			&& self
-				.options
-				.rc
-				.spec
-				.zealously_use_native_implementation
-				.unwrap_or(true);
 		let implementation = match requested {
-			JsonnetImplementation::Binary(_) if emulate_binary => JsonnetImplementation::Jrsonnet,
 			JsonnetImplementation::Binary(executable) => {
 				let mut evaluator =
 					BinaryEvaluator::new(executable, self.options.rc.spec.max_stack_depth);
@@ -1656,13 +1647,10 @@ mod tests {
 	fn an_environment_can_ask_to_be_formatted_like_the_jrsonnet_binary() {
 		let engine = Engine::new(Options::default());
 
-		// The default shortcut imitates the requested binary, including the
+		// The embedded evaluator imitates the jrsonnet binary, including the
 		// absence of Tanka's native functions.
 		assert_eq!(
-			formatting_of(
-				&engine,
-				Some(&environment_spec(Some("binary:/usr/local/bin/jrsonnet")))
-			),
+			formatting_of(&engine, Some(&environment_spec(Some("jrsonnet")))),
 			serde_json::json!({
 				"floats": "0.6",
 				"memoizeMissing": true,
@@ -1694,7 +1682,7 @@ mod tests {
 		// formatting, and a thread exporting several environments does them one
 		// after another. What one environment asked for must not decide how the
 		// next one is written out.
-		let jrsonnet = environment_spec(Some("binary:/usr/local/bin/jrsonnet"));
+		let jrsonnet = environment_spec(Some("jrsonnet"));
 		assert_eq!(formatting_of(&engine, Some(&jrsonnet))["floats"], "0.6");
 
 		let plain = environment_spec(None);

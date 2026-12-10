@@ -33,6 +33,14 @@ jobs:
           curl -fSL -o "/usr/local/bin/tk" "https://github.com/grafana/tanka/releases/latest/download/tk-linux-amd64"
           chmod +x /usr/local/bin/tk
           tk --version
+      # The jrsonnet golden fixtures name /usr/local/bin/jrsonnet, which rtk runs
+      # as named. The goldens are generated with this repository's jrsonnet, so
+      # that is the one installed; upstream formats std.manifestYamlDoc differently.
+      - name: Install jrsonnet
+        run: |
+          cargo build --release -p jrsonnet
+          sudo cp target/release/jrsonnet /usr/local/bin/jrsonnet
+          jrsonnet --version
       # The reference backend loads libjsonnet at runtime and accepts exactly
       # the version it was written against. Ubuntu's package is older, so it is
       # built from source; without it every reference test would skip.

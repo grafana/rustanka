@@ -89,6 +89,10 @@ fn fixtures_path(subpath: &str) -> PathBuf {
 		.join(subpath)
 }
 
+/// The jrsonnet binary fixtures name, which rtk runs as named. The fixture
+/// generator points tk at the jrsonnet it built instead.
+const JRSONNET_BINARY: &str = "/usr/local/bin/jrsonnet";
+
 fn stage_fixture(src: &Path, dst: &Path) {
 	for entry in walkdir::WalkDir::new(src) {
 		let entry = entry.expect("walkdir entry");
@@ -162,12 +166,12 @@ fn run_rtk_export(
 				.map(|path| env_path.join(path).to_string_lossy().to_string()),
 		);
 	}
-	// The fixture generator substitutes the path to its jrsonnet binary.
-	// Here the default shortcut handles the same request without one.
+	// The fixture generator substitutes the path to its jrsonnet binary. Here
+	// it is the same binary the fixtures' specs name.
 	argv.extend(
 		extra_args
 			.iter()
-			.map(|arg| arg.replace("{{jrsonnet}}", "jrsonnet")),
+			.map(|arg| arg.replace("{{jrsonnet}}", JRSONNET_BINARY)),
 	);
 
 	let cli = GoldenCli::try_parse_from(&argv)

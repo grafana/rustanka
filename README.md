@@ -151,14 +151,6 @@ after its flag. Use an empty string for a switch that takes no value. The
 executable uses its own stack limit unless `--max-stack` or `maxStackDepth`
 sets one.
 
-Rustanka uses its embedded interpreter by default for binary paths that end in
-`jrsonnet`. To run the named executable, set this in the project's `tkrc.yaml`.
-
-```yaml
-spec:
-  zealouslyUseNativeImplementation: false
-```
-
 ### Rustanka-only / planned
 
 | Feature | `tk` | `rtk` | Notes |

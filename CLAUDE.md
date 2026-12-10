@@ -451,10 +451,11 @@ in `tkrc.yaml`, then the environment's `spec.exportJsonnetImplementation`.
 External binaries have access to their own built-ins and receive the project's
 import paths, stack limit, external variables, and top-level arguments.
 
-By default, a binary path ending in `jrsonnet` uses the embedded evaluator.
-Set `spec.zealouslyUseNativeImplementation: false` in `tkrc.yaml` to run the
-named binary. When the embedded evaluator handles an environment requesting
-jrsonnet, it matches the binary's formatting:
+A `binary:` path always runs the named executable, even one ending in
+`jrsonnet`. When the embedded evaluator handles an environment requesting
+jrsonnet — `exportJsonnetImplementation: jrsonnet`, or a jrsonnet binary that
+the CLI or `tkrc.yaml` overrides with the embedded `jrsonnet` — it matches the
+binary's formatting:
 
 - `std.manifestYamlDoc` quotes values only when it quotes keys, rather than always
 - `std.manifestYamlStream` renders an empty stream as `...` rather than `---`
@@ -463,7 +464,12 @@ jrsonnet, it matches the binary's formatting:
 
 An environment is recognised as asking for this when the implementation is `jrsonnet`, or a `binary:` path *ending* in `jrsonnet`. It is applied per environment, so one inline environment can ask for it while its neighbour does not. There is no way to ask for the individual formatting choices on their own: an environment either asks for a jrsonnet binary or it does not.
 
-Two golden fixtures depend on all of this: `yaml_output_env_jrsonnet` and `inline_env_export_impl_mixed`.
+Two golden fixtures depend on all of this: `yaml_output_env_jrsonnet` and
+`inline_env_export_impl_mixed`. They name `binary:/usr/local/bin/jrsonnet`,
+which rtk runs as named, so the golden tests need that binary installed — and it
+has to be this repository's jrsonnet (`cargo build --release -p jrsonnet`), since
+that is what the generator gives tk. Upstream's `std.manifestYamlDoc` always
+quotes string values and fails `yaml_output_env_jrsonnet`.
 
 ### The reference interpreter
 

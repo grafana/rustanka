@@ -63,14 +63,12 @@ fi
 		);
 		serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
 	};
+	// A binary named like jrsonnet is still the binary that was named.
 	let cli_binary = ["--jsonnet-implementation", "binary:./test jrsonnet"];
-	assert_eq!(eval_command(&cli_binary)["result"], "embedded");
-	assert_eq!(eval_command(&[])["result"], "embedded");
-
-	let rc = directory.path().join("tkrc.yaml");
-	fs::write(&rc, "spec:\n  zealouslyUseNativeImplementation: false\n").unwrap();
 	assert_eq!(eval_command(&cli_binary)["result"], "external file");
 	assert_eq!(eval_command(&[])["result"], "external file");
+
+	let rc = directory.path().join("tkrc.yaml");
 
 	fs::write(
 		&rc,
@@ -80,11 +78,7 @@ fi
 	fs::hard_link(executable, directory.path().join("test jsonnet")).unwrap();
 	assert_eq!(eval_command(&[])["result"], "external file");
 
-	fs::write(
-		rc,
-		"spec:\n  zealouslyUseNativeImplementation: false\n  jsonnetImplementation: jrsonnet\n",
-	)
-	.unwrap();
+	fs::write(rc, "spec:\n  jsonnetImplementation: jrsonnet\n").unwrap();
 	assert_eq!(eval_command(&[])["result"], "embedded");
 	assert_eq!(
 		eval_command(&[
