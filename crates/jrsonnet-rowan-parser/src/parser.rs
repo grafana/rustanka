@@ -174,8 +174,14 @@ impl Parser {
 		assert_ne!(self.offset, self.kinds.len(), "already at end");
 		self.events.push(Event::Token { kind });
 		self.offset += 1;
-		self.steps.set(0);
+		self.progressed();
 		self.clear_expected_syntaxes();
+	}
+	/// Consuming a token or completing a node is progress: unwinding a deep
+	/// nest at the end of input completes a node per level without consuming
+	/// anything, so counting from the last token alone would call it stuck.
+	pub(crate) fn progressed(&self) {
+		self.steps.set(0);
 	}
 	fn step(&self) {
 		use std::fmt::Write;

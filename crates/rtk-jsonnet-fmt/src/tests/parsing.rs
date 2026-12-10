@@ -517,6 +517,26 @@ fn first_repeated_literal_field() {
 	assert_eq!(error.message, "Duplicate field: b");
 }
 
+/// Duplicates are scanned for among the first few names and looked up in a
+/// table after, which is built from everything before it.
+#[rstest::rstest]
+#[case::scanned(3)]
+#[case::at_the_switch(16)]
+#[case::looked_up(20)]
+fn duplicate_either_side_of_the_table(#[case] at: usize) {
+	let names: Vec<_> = (0..at).map(|i| format!("f{i}: 0, [x]: 0")).collect();
+	let input = format!("{{ {}, f1: 0 }}", names.join(", "));
+	let error = crate::format(&input, Quirks::Go).unwrap_err();
+	assert_eq!(error.offset, input.rfind("f1:").unwrap());
+	assert_eq!(error.message, "Duplicate field: f1");
+
+	let binds: Vec<_> = (0..at).map(|i| format!("v{i} = 0")).collect();
+	let input = format!("local {}, v1 = 0; 0", binds.join(", "));
+	let error = crate::format(&input, Quirks::Go).unwrap_err();
+	assert_eq!(error.offset, input.rfind("v1 =").unwrap());
+	assert_eq!(error.message, "Duplicate local var: v1");
+}
+
 #[test]
 fn large_literal_object() {
 	use std::fmt::Write;

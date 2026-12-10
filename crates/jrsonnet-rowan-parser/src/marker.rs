@@ -74,6 +74,7 @@ impl Marker {
 			error: error.map(Box::new),
 		});
 		p.entered -= 1;
+		p.progressed();
 		p.clear_outdated_hints();
 		CompletedMarker {
 			start_event_idx: self.start_event_idx,

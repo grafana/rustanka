@@ -234,12 +234,17 @@ impl Walk<'_> {
 	/// Reads `directory`, whose entries are spelled below `clean`, its
 	/// cleaned path.
 	fn directory(&mut self, directory: &Path, clean: &Path) -> Result<()> {
+		// Each name is read once: `DirEntry::file_name` allocates, and names
+		// in a directory are unique, so the sort need not be stable.
 		let mut entries = fs::read_dir(directory)
-			.and_then(|entries| entries.collect::<Result<Vec<_>, _>>())
+			.and_then(|entries| {
+				entries
+					.map(|entry| entry.map(|entry| (entry.file_name(), entry)))
+					.collect::<Result<Vec<_>, _>>()
+			})
 			.with_context(|| format!("open {}", directory.display()))?;
-		entries.sort_by_key(fs::DirEntry::file_name);
-		for entry in entries {
-			let name = entry.file_name();
+		entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+		for (name, entry) in entries {
 			let is_dir = entry
 				.file_type()
 				.with_context(|| format!("lstat {}", clean.join(&name).display()))?

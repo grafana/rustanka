@@ -25,6 +25,8 @@ type Assertion = (Fodder, Node, Option<(Fodder, Node)>);
 
 /// Keys live in the growing AST vector. Indexing their positions lets each
 /// lookup borrow its key without cloning names or borrowing across a push.
+/// Most objects and `local`s have a handful of names, so the table is only
+/// built, from every earlier position, once a scan would grow costly.
 #[derive(Default)]
 struct NameSet {
 	hashes: RandomState,
@@ -32,7 +34,22 @@ struct NameSet {
 }
 
 impl NameSet {
+	const SCANNED: usize = 16;
+
+	/// Whether `key`, at `index`, is new among the keys before it.
 	fn insert<K: Hash + Eq>(&mut self, index: usize, key: K, key_at: impl Fn(usize) -> K) -> bool {
+		if index < Self::SCANNED {
+			return !(0..index).any(|i| key_at(i) == key);
+		}
+		if self.indices.is_empty() {
+			for i in 0..index {
+				self.add(i, key_at(i), &key_at);
+			}
+		}
+		self.add(index, key, &key_at)
+	}
+
+	fn add<K: Hash + Eq>(&mut self, index: usize, key: K, key_at: &impl Fn(usize) -> K) -> bool {
 		let hash = self.hashes.hash_one(&key);
 		match self.indices.entry(
 			hash,
