@@ -1,6 +1,7 @@
 """Regression coverage for benchmark comparisons without Tanka."""
 
 import importlib.util
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -46,6 +47,27 @@ tests: []
             runner.config.fixture_generator = "exit 23"
             with self.assertRaises(subprocess.CalledProcessError):
                 runner.generate_fixtures(fixtures)
+
+
+    def test_bundler_projects_generate_without_environment_counts(self):
+        root = Path(__file__).resolve().parents[2]
+        config = benchmark.BenchmarkConfig.from_yaml(
+            root / "rtk/benchmarks/bundler.yaml", root)
+        self.assertIsNone(config.fixtures)
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = benchmark.BenchmarkRunner(config, root, [])
+            runner.generate_fixtures(Path(tmp))
+            for test in config.tests:
+                with self.subTest(test=test.name):
+                    project = Path(tmp) / test.cwd
+                    self.assertTrue((project / "jsonnetfile.lock.json").is_file())
+                    if test.prepare:
+                        self.assertEqual(list((project / "lib").iterdir()), [])
+                        subprocess.run(
+                            ["sh", "-c", test.prepare], cwd=project, check=True)
+                        self.assertEqual(
+                            len(list((project / "lib").glob("*.libsonnet"))),
+                            int(test.cwd.removeprefix("rewrite-")))
 
 
 class BaseOnlyTests(unittest.TestCase):
@@ -114,6 +136,39 @@ class BaseOnlyTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in run.call_args_list], [
             ["sh", "-c", f"prepare {self.runner.export_dir_rtk}"],
             ["sh", "-c", f"prepare {self.runner.export_dir_rtk_base}"]])
+
+    def test_case_prepare_and_command_use_the_same_directory(self):
+        project = self.root / "package tree"
+        project.mkdir()
+        self.runner.config.prepare = "exit 1"
+        test = benchmark.Test(
+            "rewrite", command="rewrite", cwd=project.name,
+            prepare="printf original > source",
+        )
+        for binary in (self.runner.rtk, self.runner.rtk_base):
+            binary.write_text(
+                "#!/bin/sh\n[ \"$(cat source)\" = original ] || exit 1\n"
+                "printf rewritten > source\n")
+            binary.chmod(0o755)
+
+        self.runner.validate_test(test)
+        self.assertEqual((project / "source").read_text(), "rewritten")
+
+        def execute(args, **kwargs):
+            Path(args[args.index("--export-markdown") + 1]).write_text("benchmark")
+            return self.result()
+
+        with patch.object(benchmark.subprocess, "run", side_effect=execute) as run, \
+                patch.object(self.runner, "_parse_benchmark_json", return_value={}):
+            self.runner.run_generated_benchmark(test, self.root / "out.md", 1)
+        args = run.call_args.args[0]
+        prefix = f"cd {shlex.quote(str(project))} && "
+        preparations = [shlex.split(args[i + 1]) for i, arg in enumerate(args) if arg == "--prepare"]
+        self.assertEqual(preparations, [["sh", "-c", prefix + test.prepare]] * 2)
+        for name, binary in (("rtk", self.runner.rtk), ("rtk-base", self.runner.rtk_base)):
+            cmd = args[args.index(name) + 1]
+            self.assertEqual(
+                shlex.split(cmd), ["sh", "-c", f"{prefix}{binary} rewrite >/dev/null"])
 
     def test_diff_omits_tanka_and_rejects_base_failure(self):
         self.runner.config.mode = "diff"
