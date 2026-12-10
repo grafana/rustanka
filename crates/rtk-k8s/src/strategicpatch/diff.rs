@@ -713,9 +713,8 @@ fn diff_arrays_strategic(
 		}
 	}
 
-	// If no changes, return empty array
 	if result.is_empty() {
-		return Ok(Value::Array(vec![]));
+		return Ok(Value::Object(Map::new()));
 	}
 
 	// Wrap result in an object with $setElementOrder if needed
@@ -876,11 +875,13 @@ fn has_retain_keys_ancestor(path: &str, schema: &dyn SchemaLookup) -> bool {
 	false
 }
 
-/// Check if a patch is empty (no changes).
+/// Check if a diff found no changes.
+///
+/// "No change" is always an empty object. An array is a replacement, so an
+/// empty one clears the list and must reach the patch.
 fn is_empty_patch(patch: &Value) -> bool {
 	match patch {
 		Value::Object(map) => map.is_empty(),
-		Value::Array(arr) => arr.is_empty(),
 		Value::Null => true,
 		_ => false,
 	}
@@ -1647,6 +1648,34 @@ mod tests {
 				"containers": [{"$patch": "replace"}]
 			})
 		);
+	}
+
+	#[rstest]
+	#[case::with_last_applied(Some(json!({"spec": {"template": {"spec": {"containers": [
+		{"name": "app", "args": ["--verbose"]}
+	]}}}})))]
+	#[case::without_last_applied(None)]
+	fn clearing_an_atomic_list_is_kept_in_the_patch(#[case] original: Option<serde_json::Value>) {
+		let current = json!({"spec": {"template": {"spec": {"containers": [
+			{"name": "app", "args": ["--verbose"]}
+		]}}}});
+		let modified = json!({"spec": {"template": {"spec": {"containers": [
+			{"name": "app", "args": []}
+		]}}}});
+		let schema = deployment_schema();
+		let patch =
+			create_three_way_merge_patch(original.as_ref(), &modified, &current, &schema).unwrap();
+		assert_eq!(
+			patch,
+			json!({"spec": {"template": {"spec": {
+				"containers": [{"name": "app", "args": []}],
+				"$setElementOrder/containers": [{"name": "app"}]
+			}}}})
+		);
+		let merged =
+			crate::strategicpatch::merge::apply_strategic_patch(&current, &patch, &schema, "")
+				.unwrap();
+		assert_eq!(merged, modified);
 	}
 
 	#[test]

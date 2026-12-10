@@ -198,13 +198,11 @@ fn get_merge_key_value(item: &Value, merge_keys: &MergeKeys<'_>) -> Option<Strin
 }
 
 /// Check if a value is empty (for patch purposes).
+///
+/// Only an empty object carries no change: an empty array clears a list and
+/// null deletes a field.
 fn is_empty_value(value: &Value) -> bool {
-	match value {
-		Value::Object(map) => map.is_empty(),
-		Value::Array(arr) => arr.is_empty(),
-		Value::Null => false, // Null is a deletion marker, not empty
-		_ => false,
-	}
+	value.as_object().is_some_and(Map::is_empty)
 }
 
 /// Check if a value is a delete directive.
