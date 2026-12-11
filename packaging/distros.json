@@ -1,0 +1,61 @@
+[
+  {
+    "type": "deb",
+    "libc": "musl",
+    "smoke_image": "docker.io/library/debian:12"
+  },
+  {
+    "type": "rpm",
+    "libc": "musl",
+    "release": "1",
+    "smoke_image": "registry.fedoraproject.org/fedora:44"
+  },
+  {
+    "type": "deb",
+    "distro": "debian-12",
+    "libc": "glibc2.36",
+    "version_metadata": "deb12",
+    "depends": ["libc6 (>= 2.36)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/debian:12"
+  },
+  {
+    "type": "deb",
+    "distro": "debian-13",
+    "libc": "glibc2.41",
+    "version_metadata": "deb13",
+    "depends": ["libc6 (>= 2.41)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/debian:13"
+  },
+  {
+    "type": "deb",
+    "distro": "ubuntu-24.04",
+    "libc": "glibc2.39",
+    "version_metadata": "ubuntu24.04",
+    "depends": ["libc6 (>= 2.39)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/ubuntu:24.04"
+  },
+  {
+    "type": "deb",
+    "distro": "ubuntu-26.04",
+    "libc": "glibc2.43",
+    "version_metadata": "ubuntu26.04",
+    "depends": ["libc6 (>= 2.43)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/ubuntu:26.04"
+  },
+  {
+    "type": "rpm",
+    "distro": "fedora-44",
+    "libc": "glibc2.43",
+    "release": "1.fc44",
+    "depends": ["glibc >= 2.43", "libgcc"],
+    "smoke_image": "registry.fedoraproject.org/fedora:44"
+  },
+  {
+    "type": "rpm",
+    "distro": "fedora-45",
+    "libc": "glibc2.44",
+    "release": "1.fc45",
+    "depends": ["glibc >= 2.44", "libgcc"],
+    "smoke_image": "registry.fedoraproject.org/fedora:45"
+  }
+]

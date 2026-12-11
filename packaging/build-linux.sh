@@ -75,16 +75,18 @@ install_rust() {
   rust_channel=$(sed -nE 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
   rust_channel="${rust_channel:-stable}"
 
+  export PATH="${HOME}/.cargo/bin:${PATH}"
+
   if ! command -v rustup >/dev/null 2>&1; then
+    # A fresh install already provides the native host target.
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --profile minimal --default-toolchain "${rust_channel}" --no-modify-path
+  else
+    rustup toolchain install "${rust_channel}" --profile minimal --no-self-update
+    rustup target add "${RUST_TARGET}"
   fi
 
-  export PATH="${HOME}/.cargo/bin:${PATH}"
   export RUSTUP_TOOLCHAIN="${rust_channel}"
-
-  rustup toolchain install "${rust_channel}" --profile minimal --no-self-update
-  rustup target add "${RUST_TARGET}"
   rustc --version
   cargo --version
 }
@@ -126,6 +128,20 @@ if [ "${LIBC_LABEL}" = "musl" ]; then
   export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+crt-static"
 fi
 
+# Hand build outputs back to the host user even if the build fails, so a
+# failed run doesn't leave a root-owned Cargo.lock or OUT_DIR behind.
+cleanup() {
+  if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
+    if [ -d "${OUT_DIR}" ]; then
+      chown -R "${HOST_UID}:${HOST_GID}" "${OUT_DIR}"
+    fi
+    if [ -f Cargo.lock ]; then
+      chown "${HOST_UID}:${HOST_GID}" Cargo.lock
+    fi
+  fi
+}
+trap cleanup EXIT
+
 mkdir -p "${OUT_DIR}"
 
 for profile in ${PROFILES}; do
@@ -146,13 +162,9 @@ for profile in ${PROFILES}; do
 
   verify_binary "${rtk_out}" "${profile}"
   verify_binary "${jrsonnet_out}" "${profile}"
-done
 
-if [ -n "${HOST_UID:-}" ] && [ -n "${HOST_GID:-}" ]; then
-  chown -R "${HOST_UID}:${HOST_GID}" "${OUT_DIR}"
-  if [ -f Cargo.lock ]; then
-    chown "${HOST_UID}:${HOST_GID}" Cargo.lock
-  fi
-fi
+  # Free the fat-LTO build tree before the next profile links.
+  rm -rf "${CARGO_TARGET_DIR:?}/${RUST_TARGET}/${profile}"
+done
 
 ls -lh "${OUT_DIR}"

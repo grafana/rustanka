@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds portable (musl) and distribution-specific (glibc) .deb and .rpm
 # packages for Rustanka (rtk) using nfpm, matching the naming and versioning
-# rules expected by sync-linux-packages / package-publish in deployment_tools.
+# rules expected by sync-linux-packages / package-publish. Targets are listed
+# in distros.json.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -54,14 +55,9 @@ trap 'rm -rf "${WORK_DIR}"' EXIT
 # -<distribution>-<release>.(deb|rpm) so package-publish routes them to the
 # distribution release's repository.
 build_pkg() {
-  local pkg_type="$1"
-  local arch="$2"
-  local libc_label="$3"
-  local version_metadata="$4"
-  local release="$5"
-  local output_file="$6"
-  shift 6
-  local deps=("$@")
+  local arch="$1" pkg_type="$2" libc_label="$3" version_metadata="$4" release="$5" deps_list="$6" output_file="$7"
+  local deps
+  IFS=';' read -r -a deps <<< "${deps_list}"
 
   local rtk_bin="${BINARIES_DIR}/rustanka-linux-${libc_label}-${arch}"
   local jrsonnet_bin="${BINARIES_DIR}/jrsonnet-linux-${libc_label}-${arch}"
@@ -137,33 +133,17 @@ for arch in "${ARCH_LIST[@]}"; do
       ;;
   esac
 
-  # Portable musl packages (main repositories: stable / rpm).
-  build_pkg deb "${arch}" musl "" "" \
-    "rustanka-${VERSION}-${arch}.deb"
-  build_pkg rpm "${arch}" musl "" "1" \
-    "rustanka-${VERSION}-1.${rpm_arch}.rpm"
-
-  # Distribution-specific glibc DEB packages.
-  build_pkg deb "${arch}" glibc2.36 "deb12" "" \
-    "rustanka-${VERSION}-${arch}-debian-12.deb" \
-    "libc6 (>= 2.36)" "libgcc-s1"
-  build_pkg deb "${arch}" glibc2.41 "deb13" "" \
-    "rustanka-${VERSION}-${arch}-debian-13.deb" \
-    "libc6 (>= 2.41)" "libgcc-s1"
-  build_pkg deb "${arch}" glibc2.39 "ubuntu24.04" "" \
-    "rustanka-${VERSION}-${arch}-ubuntu-24.04.deb" \
-    "libc6 (>= 2.39)" "libgcc-s1"
-  build_pkg deb "${arch}" glibc2.43 "ubuntu26.04" "" \
-    "rustanka-${VERSION}-${arch}-ubuntu-26.04.deb" \
-    "libc6 (>= 2.43)" "libgcc-s1"
-
-  # Distribution-specific glibc RPM packages.
-  build_pkg rpm "${arch}" glibc2.43 "" "1.fc44" \
-    "rustanka-${VERSION}-1.${rpm_arch}-fedora-44.rpm" \
-    "glibc >= 2.43" "libgcc"
-  build_pkg rpm "${arch}" glibc2.44 "" "1.fc45" \
-    "rustanka-${VERSION}-1.${rpm_arch}-fedora-45.rpm" \
-    "glibc >= 2.44" "libgcc"
+  # One '|'-separated row per target: type, libc, version_metadata, release,
+  # ';'-separated depends, output filename.
+  targets=$(jq -r --arg version "${VERSION}" --arg arch "${arch}" --arg rpm_arch "${rpm_arch}" '
+    .[] | (if .distro then "-\(.distro)" else "" end) as $suffix
+    | [.type, .libc, .version_metadata // "", .release // "", (.depends // [] | join(";")),
+       if .type == "deb" then "rustanka-\($version)-\($arch)\($suffix).deb"
+       else "rustanka-\($version)-1.\($rpm_arch)\($suffix).rpm" end]
+    | join("|")' "${SCRIPT_DIR}/distros.json")
+  while IFS='|' read -r -u 3 pkg_type libc_label version_metadata release deps_list output_file; do
+    build_pkg "${arch}" "${pkg_type}" "${libc_label}" "${version_metadata}" "${release}" "${deps_list}" "${output_file}"
+  done 3<<< "${targets}"
 done
 
 ls -lh "${OUTPUT_DIR}"

@@ -113,6 +113,8 @@ jobs:
             fi
             cp "target/${{ matrix.target }}/${profile}/rtk" "dist/rustanka${suffix}-${{ matrix.asset_name }}"
             cp "target/${{ matrix.target }}/${profile}/jrsonnet" "dist/jrsonnet${suffix}-${{ matrix.target }}"
+            # Free the fat-LTO build tree before the next profile links.
+            rm -rf "target/${{ matrix.target }}/${profile}"
           done
           chmod +x dist/*
           ls -lh dist/
@@ -213,18 +215,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.4
 
-      # Dockerfile uses gcr.io/distroless/cc-debian13, which ships glibc 2.41.
-      - name: Download Debian 13 (glibc 2.41) binaries
+      # Dockerfile uses gcr.io/distroless/cc-debian13 (glibc 2.41). Binaries
+      # linked against glibc 2.36 run there and also on older glibc hosts
+      # (e.g. Ubuntu 24.04, glibc 2.39) that extract them from the image.
+      - name: Download glibc 2.36 binaries
         uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
         with:
-          name: binaries-linux-glibc2.41-${{ matrix.arch.name }}
+          name: binaries-linux-glibc2.36-${{ matrix.arch.name }}
           path: binaries
 
       - name: Prepare binaries for Docker
         run: |
           mkdir -p docker-bin
-          cp "binaries/rustanka${{ matrix.variant.suffix }}-linux-glibc2.41-${{ matrix.arch.name }}" docker-bin/rtk
-          cp "binaries/jrsonnet${{ matrix.variant.suffix }}-linux-glibc2.41-${{ matrix.arch.name }}" docker-bin/jrsonnet
+          cp "binaries/rustanka${{ matrix.variant.suffix }}-linux-glibc2.36-${{ matrix.arch.name }}" docker-bin/rtk
+          cp "binaries/jrsonnet${{ matrix.variant.suffix }}-linux-glibc2.36-${{ matrix.arch.name }}" docker-bin/jrsonnet
           chmod +x docker-bin/*
 
       - name: Inject slug/short variables
@@ -284,7 +288,7 @@ jobs:
   release:
     name: Create Release
     if: github.event_name == 'push'
-    needs: [build-linux, build-darwin, package-linux]
+    needs: [build-linux, build-darwin, package-linux, docker-manifest]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -4,6 +4,8 @@
 # sort strictly newer than the portable musl package.
 set -euo pipefail
 
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+
 VERSION=""
 PACKAGES_DIR=""
 ARCH=""
@@ -66,14 +68,18 @@ test_deb() {
   echo "=== Smoke-testing ${pkg_file} in ${image} ==="
   "${CONTAINER_RUNTIME}" run --rm -i \
     -v "${PACKAGES_DIR}:/pkgs:${MOUNT_OPTS}" \
+    -e "VERSION=${VERSION}" \
     -e "PKG_FILE=${pkg_file}" \
     -e "PORTABLE_PKG=${PORTABLE_DEB}" \
     -e "COMPARE_PORTABLE=${compare_portable}" \
     "${image}" \
     bash -euo pipefail -s <<'EOF'
 dpkg -i "/pkgs/${PKG_FILE}"
-rtk --version
-rtk-jrsonnet --version
+rtk_ver=$(rtk --version)
+jr_ver=$(rtk-jrsonnet --version)
+echo "rtk --version: ${rtk_ver}; rtk-jrsonnet --version: ${jr_ver}"
+test "${rtk_ver}" = "rtk ${VERSION}"
+test "${jr_ver}" = "jrsonnet ${VERSION}"
 tmp=$(mktemp -d)
 echo '{}' > "${tmp}/jsonnetfile.json"
 echo '{ ok: 1 + 1 }' > "${tmp}/main.jsonnet"
@@ -101,6 +107,7 @@ test_rpm() {
   echo "=== Smoke-testing ${pkg_file} in ${image} ==="
   "${CONTAINER_RUNTIME}" run --rm -i \
     -v "${PACKAGES_DIR}:/pkgs:${MOUNT_OPTS}" \
+    -e "VERSION=${VERSION}" \
     -e "PKG_FILE=${pkg_file}" \
     -e "PORTABLE_PKG=${PORTABLE_RPM}" \
     -e "COMPARE_PORTABLE=${compare_portable}" \
@@ -109,8 +116,11 @@ test_rpm() {
 # Packages are GPG-signed later by sync-linux-packages / package-publish;
 # RPM 6 (Fedora 45+) rejects unsigned packages without --nosignature.
 rpm -i --nosignature "/pkgs/${PKG_FILE}"
-rtk --version
-rtk-jrsonnet --version
+rtk_ver=$(rtk --version)
+jr_ver=$(rtk-jrsonnet --version)
+echo "rtk --version: ${rtk_ver}; rtk-jrsonnet --version: ${jr_ver}"
+test "${rtk_ver}" = "rtk ${VERSION}"
+test "${jr_ver}" = "jrsonnet ${VERSION}"
 tmp=$(mktemp -d)
 echo '{}' > "${tmp}/jsonnetfile.json"
 echo '{ ok: 1 + 1 }' > "${tmp}/main.jsonnet"
@@ -131,18 +141,30 @@ fi
 EOF
 }
 
-# Portable musl packages tested on baseline Debian and Fedora containers.
-test_deb "docker.io/library/debian:12" "${PORTABLE_DEB}" "false"
-test_rpm "registry.fedoraproject.org/fedora:44" "${PORTABLE_RPM}" "false"
+# One '|'-separated row per target: type, package file, smoke-test image, and
+# whether to check it sorts newer than the portable package.
+targets=$(jq -r --arg version "${VERSION}" --arg arch "${ARCH}" --arg rpm_arch "${RPM_ARCH}" '
+  .[] | (if .distro then "-\(.distro)" else "" end) as $suffix
+  | [.type,
+     if .type == "deb" then "rustanka-\($version)-\($arch)\($suffix).deb"
+     else "rustanka-\($version)-1.\($rpm_arch)\($suffix).rpm" end,
+     .smoke_image, (.distro != null | tostring)]
+  | join("|")' "${SCRIPT_DIR}/distros.json")
 
-# Distribution-specific glibc DEB packages.
-test_deb "docker.io/library/debian:12" "rustanka-${VERSION}-${ARCH}-debian-12.deb" "true"
-test_deb "docker.io/library/debian:13" "rustanka-${VERSION}-${ARCH}-debian-13.deb" "true"
-test_deb "docker.io/library/ubuntu:24.04" "rustanka-${VERSION}-${ARCH}-ubuntu-24.04.deb" "true"
-test_deb "docker.io/library/ubuntu:26.04" "rustanka-${VERSION}-${ARCH}-ubuntu-26.04.deb" "true"
+declare -A TESTED=()
+while IFS='|' read -r -u 3 pkg_type pkg_file image compare_portable; do
+  "test_${pkg_type}" "${image}" "${pkg_file}" "${compare_portable}"
+  TESTED["${pkg_file}"]=1
+done 3<<< "${targets}"
 
-# Distribution-specific glibc RPM packages.
-test_rpm "registry.fedoraproject.org/fedora:44" "rustanka-${VERSION}-1.${RPM_ARCH}-fedora-44.rpm" "true"
-test_rpm "registry.fedoraproject.org/fedora:45" "rustanka-${VERSION}-1.${RPM_ARCH}-fedora-45.rpm" "true"
+untested=()
+for pkg in "${PACKAGES_DIR}"/*.deb "${PACKAGES_DIR}"/*.rpm; do
+  [ -e "${pkg}" ] || continue
+  [ -n "${TESTED["${pkg##*/}"]:-}" ] || untested+=("${pkg##*/}")
+done
+if [ "${#untested[@]}" -gt 0 ]; then
+  echo "Packages in ${PACKAGES_DIR} not covered by distros.json: ${untested[*]}" >&2
+  exit 1
+fi
 
 echo "All ${ARCH} package smoke tests passed!"
