@@ -121,9 +121,35 @@ Status is relative to [Tanka](https://github.com/grafana/tanka) (`tk`). ✅ impl
 | Helm templating (`std.native('helmTemplate')`) | ✅ | ✅ | |
 | Helm chart vendoring (`tool charts`) | ✅ | ✅ | |
 | Kustomize (`std.native('kustomizeBuild')`) | ✅ | ✅ | |
-| `--jsonnet-implementation` (`go`, `binary:…`, `c++`, `reference`) | ✅ | ❌ | Always uses built-in jrsonnet. Tracking: [#23](https://github.com/grafana/rustanka/issues/23), [#33](https://github.com/grafana/rustanka/issues/33), [#34](https://github.com/grafana/rustanka/issues/34) |
-| `spec.exportJsonnetImplementation` | ✅ | ➖ | No-op: evaluation is always jrsonnet |
+| `--jsonnet-implementation` | ✅ | ✅ | Supports `binary:<path>`, `jrsonnet`, and `c++` (alias `reference`). `go` leaves the choice to project configuration. |
+| `spec.exportJsonnetImplementation` | ✅ | ✅ | Sets the interpreter for an environment. |
 | jsonnet-bundler (`jb`) | ➖ | ➖ | External tool. Planned as `rtk bundler`: [#27](https://github.com/grafana/rustanka/issues/27) |
+
+### External Jsonnet interpreters
+
+Use `rtk eval --jsonnet-implementation binary:jsonnet <path>` to find
+`jsonnet` on `PATH`, or pass a path to the executable after `binary:`.
+You can also set `spec.jsonnetImplementation` in `tkrc.yaml` for a
+project or `spec.exportJsonnetImplementation` for an environment. The CLI
+choice takes precedence over the project choice, which takes precedence over
+the environment choice. External interpreters use the Jsonnet CLI and return
+JSON. Tanka's native functions are unavailable in those subprocesses.
+
+Use the `type` and `flags` form to pass extra options to the selected executable.
+
+```yaml
+spec:
+  jsonnetImplementation:
+    type: binary:jsonnet
+    flags:
+      max-trace: "10"
+```
+
+A bare key such as `max-trace` becomes `--max-trace`. Keys that already start
+with a dash are passed as written. A nonempty string value becomes one argument
+after its flag. Use an empty string for a switch that takes no value. The
+executable uses its own stack limit unless `--max-stack` or `maxStackDepth`
+sets one.
 
 ### Rustanka-only / planned
 

@@ -4858,6 +4858,7 @@ dependencies = [
  "clap",
  "rayon",
  "regex",
+ "rtk-jsonnet-binary",
  "rtk-jsonnet-core",
  "rtk-jsonnet-helm",
  "rtk-jsonnet-jrsonnet",
@@ -4875,6 +4876,15 @@ dependencies = [
  "tracing",
  "url",
  "walkdir",
+]
+
+[[package]]
+name = "rtk-jsonnet-binary"
+version = "0.5.0-pre99"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]
