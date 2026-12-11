@@ -946,7 +946,9 @@ fn expr_suffix(p: &mut Parser<'_>) -> Result<Expr> {
 
 fn prefix_binding_power(op: UnaryOpType) -> u8 {
 	match op {
-		UnaryOpType::Plus | UnaryOpType::Minus | UnaryOpType::Not | UnaryOpType::BitNot => 20,
+		// Above `*`, `/` and `%`, so `~1 * 2` is `(~1) * 2` and `-4` as in go-jsonnet
+		// and libjsonnet, rather than `~(1 * 2)`.
+		UnaryOpType::Plus | UnaryOpType::Minus | UnaryOpType::Not | UnaryOpType::BitNot => 22,
 	}
 }
 

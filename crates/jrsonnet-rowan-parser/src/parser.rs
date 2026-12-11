@@ -174,12 +174,19 @@ impl Parser {
 		assert_ne!(self.offset, self.kinds.len(), "already at end");
 		self.events.push(Event::Token { kind });
 		self.offset += 1;
+		self.progressed();
 		self.clear_expected_syntaxes();
+	}
+	/// Consuming a token or completing a node is progress: unwinding a deep
+	/// nest at the end of input completes a node per level without consuming
+	/// anything, so counting from the last token alone would call it stuck.
+	pub(crate) fn progressed(&self) {
+		self.steps.set(0);
 	}
 	fn step(&self) {
 		use std::fmt::Write;
 		let steps = self.steps.get();
-		if steps >= 15_000_000 {
+		if steps >= 100_000 {
 			let mut out = "seems like parsing is stuck".to_owned();
 			{
 				let last = 20;
@@ -280,7 +287,17 @@ impl fmt::Display for ExpectedSyntax {
 	}
 }
 
+/// How close to the end of the stack parsing may get before it moves to a
+/// fresh segment, and how large each new segment is: nesting is limited by
+/// memory rather than by the thread's stack.
+const RED_ZONE: usize = 128 * 1024;
+const STACK_SEGMENT: usize = 2 * 1024 * 1024;
+
 fn expr(p: &mut Parser) -> CompletedMarker {
+	stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, || expr_inner(p))
+}
+
+fn expr_inner(p: &mut Parser) -> CompletedMarker {
 	let m = p.start();
 	while p.at(T![local]) || p.at(T![assert]) {
 		let m = p.start();
@@ -315,6 +332,15 @@ fn expr(p: &mut Parser) -> CompletedMarker {
 }
 
 fn expr_binding_power(
+	p: &mut Parser,
+	minimum_binding_power: u8,
+) -> Result<CompletedMarker, CompletedMarker> {
+	stacker::maybe_grow(RED_ZONE, STACK_SEGMENT, || {
+		expr_binding_power_inner(p, minimum_binding_power)
+	})
+}
+
+fn expr_binding_power_inner(
 	p: &mut Parser,
 	minimum_binding_power: u8,
 ) -> Result<CompletedMarker, CompletedMarker> {
@@ -443,6 +469,11 @@ fn visibility(p: &mut Parser) {
 	if !p.at_ts(TS![:]) {
 		p.error_with_recovery_set(TS![=]);
 	}
+	// Recovery may have stopped at the end of the input, as in `{a`.
+	if p.at_end() {
+		m.complete(p, VISIBILITY);
+		return;
+	}
 	p.bump();
 	'colons: {
 		if !p.at_ts(TS![:]) {
@@ -570,7 +601,11 @@ fn param(p: &mut Parser) {
 }
 fn params_desc(p: &mut Parser) -> CompletedMarker {
 	let m = p.start();
-	p.bump_assert(T!['(']);
+	if !p.at(T!['(']) {
+		p.error_with_no_skip();
+		return m.complete(p, PARAMS_DESC);
+	}
+	p.bump();
 
 	loop {
 		if p.at(T![')']) {
@@ -938,7 +973,11 @@ fn lhs_basic(p: &mut Parser) -> Result<CompletedMarker, CompletedMarker> {
 	} else if p.at(T![import]) || p.at(T![importstr]) || p.at(T![importbin]) {
 		let m = p.start();
 		p.bump();
-		text(p);
+		if Text::can_cast(p.current()) {
+			text(p);
+		} else {
+			p.error_with_recovery_set(TS![]);
+		}
 		m.complete(p, EXPR_IMPORT)
 	} else if let Some(op) = UnaryOperatorKind::cast(p.current()) {
 		let ((), right_binding_power) = op.binding_power();

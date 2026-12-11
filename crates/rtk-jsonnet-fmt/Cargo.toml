@@ -1,0 +1,20 @@
+[package]
+name = "rtk-jsonnet-fmt"
+description = "Jsonnet formatter producing the same output as go-jsonnet's (and so `tk fmt`)"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+publish = false
+
+[dependencies]
+hashbrown.workspace = true
+jrsonnet-rowan-parser.workspace = true
+stacker.workspace = true
+
+[dev-dependencies]
+rstest = "0.26.1"
+
+[lints]
+workspace = true

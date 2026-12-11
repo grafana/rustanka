@@ -99,7 +99,7 @@ Status is relative to [Tanka](https://github.com/grafana/tanka) (`tk`). ✅ impl
 | `env add` / `list` / `remove` / `set` | ✅ | ✅ | |
 | `delete` | ✅ | ✅ | |
 | `status` | ✅ | ✅ | |
-| `fmt` | ✅ | ❌ | Tracking: [#11](https://github.com/grafana/rustanka/issues/11) |
+| `fmt` | ✅ | ✅ | Byte-for-byte go-jsonnet v0.22.0 output; `--quirks`/`spec.fmt.quirks` keeps jrsonnet syntax |
 | `init` | ✅ | ✅ | |
 | `complete` | ✅ | ✅ | |
 

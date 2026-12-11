@@ -55,6 +55,7 @@ serde_json = { version = "1.0.149", features = ["preserve_order"] }
 ciborium = "0.2.2"
 serde-saphyr = { version = "2.1.1", default-features = false, features = ["deserialize"] }
 rtk-yaml = { path = "./crates/rtk-yaml" }
+rtk-jsonnet-fmt = { path = "./crates/rtk-jsonnet-fmt" }
 
 # Error handling
 anyhow = "1.0.101"

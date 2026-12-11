@@ -97,6 +97,23 @@ impl JPath {
 		Self::find_root_directory_and_rc(path.as_ref()).map(|(root, _)| root)
 	}
 
+	/// The `tkrc.yaml` of the project `path` belongs to: `None` when the
+	/// project is marked by a `jsonnetfile.json` instead, or when `path` is
+	/// in no project at all.
+	pub fn project_rc<P>(path: P) -> Result<Option<PathBuf>, Error>
+	where
+		P: AsRef<Path>,
+	{
+		// Lexically, as `resolve` does: `project/../loose.jsonnet` is no
+		// part of `project`.
+		let path = normalize_path(&JPath::make_absolute(Cow::Borrowed(path.as_ref()))?);
+		match Self::find_root_directory_and_rc(&path) {
+			Ok((_, rc)) => Ok(rc),
+			Err(Error::CouldNotFindRoot { .. }) => Ok(None),
+			Err(error) => Err(error),
+		}
+	}
+
 	/// Find the environment base directory by looking for the entrypoint.
 	fn find_base_directory(path: &Path, root_directory: &Path) -> Result<PathBuf, Error> {
 		let abs_path = JPath::find_close_directory(Cow::Borrowed(path))?.into_owned();
@@ -294,6 +311,19 @@ mod tests {
 	use tempfile::TempDir;
 
 	use super::*;
+
+	#[test]
+	fn test_project_rc_leaves_a_project_lexically() {
+		let temp = TempDir::new().unwrap();
+		let root = temp.path();
+		fs::create_dir_all(root.join("project")).unwrap();
+		fs::write(root.join("project/tkrc.yaml"), "").unwrap();
+
+		let inside = JPath::project_rc(root.join("project/x/../main.jsonnet")).unwrap();
+		assert_eq!(inside, Some(root.join("project/tkrc.yaml")));
+		let outside = JPath::project_rc(root.join("project/../loose.jsonnet")).unwrap();
+		assert_eq!(outside, None);
+	}
 
 	#[test]
 	fn test_resolve_finds_root_and_base() {

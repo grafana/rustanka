@@ -24,6 +24,8 @@ rayon = "1.10"
 rustc-hash.workspace = true
 walkdir = "2.5"
 regex = "1.10"
+smallvec.workspace = true
+stacker.workspace = true
 
 # jrsonnet dependencies for evaluation
 jrsonnet-evaluator.workspace = true
@@ -43,6 +45,9 @@ rtk-diff = { path = "../../crates/rtk-diff" }
 rtk-environments.workspace = true
 rtk-jsonnet.workspace = true
 rtk-spec.workspace = true
+
+# `fmt`, formatting as go-jsonnet does
+rtk-jsonnet-fmt.workspace = true
 
 # Telemetry
 tracing = "0.1.44"
