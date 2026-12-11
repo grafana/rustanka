@@ -266,18 +266,19 @@ pub async fn apply_environment<W: Write>(
 
 	// Compute diffs
 	tracing::debug!("computing differences");
-	let diffs = diff_engine
-		.diff_all(&manifests, false, None, false)
+	let plan = diff_engine
+		.diff_for_apply(&manifests)
 		.await
 		.context("computing diffs")?;
 
 	// Check if there are changes
-	let has_changes = diffs.iter().any(|d| d.has_changes());
+	let has_changes = plan.iter().any(|item| item.diff.has_changes());
 
 	// Display diff, unless `--diff-strategy none` asked for silence.
 	if !opts.skip_diff_output {
 		let mut output = DiffOutput::new(&mut writer, opts.color, diff_strategy)?;
-		for diff in &diffs {
+		for item in &plan {
+			let diff = &item.diff;
 			if diff.status != DiffStatus::Unchanged {
 				output.write_diff(diff)?;
 			}
@@ -286,7 +287,7 @@ pub async fn apply_environment<W: Write>(
 
 	if !has_changes {
 		eprintln!("No differences. Nothing to apply.");
-		return Ok(diffs);
+		return Ok(plan.into_iter().map(|item| item.diff).collect());
 	}
 
 	// Check if we're in dry-run mode
@@ -296,7 +297,7 @@ pub async fn apply_environment<W: Write>(
 		.is_some_and(|d| d != "none" && !d.is_empty());
 	if is_dry_run {
 		eprintln!("\nDry-run mode: no changes will be applied.");
-		return Ok(diffs);
+		return Ok(plan.into_iter().map(|item| item.diff).collect());
 	}
 
 	// Determine if we should apply
@@ -317,7 +318,7 @@ pub async fn apply_environment<W: Write>(
 
 	if !should_apply {
 		eprintln!("Apply cancelled.");
-		return Ok(diffs);
+		return Ok(plan.into_iter().map(|item| item.diff).collect());
 	}
 
 	// Create apply engine
@@ -330,14 +331,12 @@ pub async fn apply_environment<W: Write>(
 
 	// Apply changes
 	eprintln!("\nApplying changes...");
-	let mut changes_to_apply: Vec<_> = diffs
-		.iter()
-		.filter(|d| d.has_changes() && d.status != DiffStatus::Deleted)
-		.collect();
+	let mut changes_to_apply: Vec<_> = plan.iter().filter(|item| item.diff.has_changes()).collect();
 
 	// Diff display order is independent of the dependencies needed for installation.
 	changes_to_apply.sort_by(|left, right| {
 		use crate::k8s::order::kind_position;
+		let (left, right) = (&left.diff, &right.diff);
 		kind_position(&left.gvk.kind)
 			.cmp(&kind_position(&right.gvk.kind))
 			.then_with(|| left.gvk.kind.cmp(&right.gvk.kind))
@@ -345,47 +344,29 @@ pub async fn apply_environment<W: Write>(
 			.then_with(|| left.name.cmp(&right.name))
 	});
 
-	let declared_resources = crate::k8s::discovery::ApiResourceCache::from_crds(&manifests);
-
-	for diff in &changes_to_apply {
-		// Find the corresponding manifest
-		let manifest = manifests.iter().find(|m| {
-			let name = m
-				.pointer("/metadata/name")
-				.and_then(|v| v.as_str())
-				.unwrap_or("");
-			let kind = m.get("kind").and_then(|v| v.as_str()).unwrap_or("");
-			name == diff.name && kind == diff.gvk.kind
-		});
-
-		if let Some(manifest) = manifest {
-			let result = if declared_resources.lookup(&diff.gvk).is_some() {
-				apply_engine.apply_when_discovered(manifest).await
-			} else {
-				apply_engine.apply_manifest(manifest).await
-			};
-			match result {
-				Ok(_) => {
-					eprintln!(
-						"  {} {}/{} applied",
-						diff.gvk.kind,
-						diff.namespace.as_deref().unwrap_or(""),
-						diff.name
-					);
-				}
-				Err(e) => {
-					return Err(e)
-						.context(format!("failed to apply {}/{}", diff.gvk.kind, diff.name));
-				}
-			}
-		}
+	for item in &changes_to_apply {
+		let diff = &item.diff;
+		apply_engine
+			.apply_prepared(
+				&item.resource,
+				&manifests[item.index],
+				diff_engine.is_pending(&item.resource),
+			)
+			.await
+			.with_context(|| format!("failed to apply {}/{}", diff.gvk.kind, diff.name))?;
+		eprintln!(
+			"  {} {}/{} applied",
+			diff.gvk.kind,
+			diff.namespace.as_deref().unwrap_or(""),
+			diff.name
+		);
 	}
 
 	eprintln!(
 		"\nApply complete. {} resource(s) changed.",
 		changes_to_apply.len()
 	);
-	Ok(diffs)
+	Ok(plan.into_iter().map(|item| item.diff).collect())
 }
 
 /// Async implementation of the apply command.

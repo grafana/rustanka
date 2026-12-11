@@ -2,7 +2,7 @@
 
 use std::{io::Write, path::PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Args;
 use rtk_environments::export::serialize_manifest;
 
@@ -16,9 +16,9 @@ use super::{
 use crate::k8s::{
 	apply::ApplyEngine,
 	diff::{DiffStatus, DiffStrategy, ResourceDiff},
-	discovery::gvk_from_manifest,
 	order::compare_manifests,
 	output::DiffOutput,
+	resource::ResourceId,
 };
 
 #[derive(Args)]
@@ -103,21 +103,21 @@ async fn run_async<W: Write>(args: DeleteArgs, mut writer: W) -> Result<()> {
 		args.force,
 	);
 	for manifest in evaluated.manifests.iter().rev() {
-		let gvk = gvk_from_manifest(manifest).context("manifest missing apiVersion or kind")?;
-		let name = manifest
-			.pointer("/metadata/name")
-			.and_then(serde_json::Value::as_str)
-			.context("manifest missing metadata.name")?;
-		let namespace = manifest
-			.pointer("/metadata/namespace")
-			.and_then(serde_json::Value::as_str);
+		let id = ResourceId::from_manifest(manifest)?;
 		let not_found = apply
-			.delete_resource_with_options(&gvk, name, namespace, dry_run.as_deref(), args.force)
+			.delete_id(id.clone(), dry_run.as_deref(), args.force)
 			.await?;
 		if let Some(error) = not_found {
 			writeln!(writer, "Delete failed: {error}")?;
 		} else if let Some(mode) = dry_run.as_deref() {
-			write_delete_result(&mut writer, &gvk, name, namespace, mode, args.force)?;
+			write_delete_result(
+				&mut writer,
+				&id.gvk,
+				&id.name,
+				id.namespace.as_deref(),
+				mode,
+				args.force,
+			)?;
 		}
 	}
 	Ok(())
@@ -172,16 +172,11 @@ fn write_delete_result<W: Write>(
 }
 
 fn deletion_diff(manifest: &serde_json::Value) -> Result<ResourceDiff> {
-	let gvk = gvk_from_manifest(manifest).context("manifest missing apiVersion or kind")?;
-	let name = manifest
-		.pointer("/metadata/name")
-		.and_then(serde_json::Value::as_str)
-		.context("manifest missing metadata.name")?
-		.to_owned();
-	let namespace = manifest
-		.pointer("/metadata/namespace")
-		.and_then(serde_json::Value::as_str)
-		.map(str::to_owned);
+	let ResourceId {
+		gvk,
+		name,
+		namespace,
+	} = ResourceId::from_manifest(manifest)?;
 	Ok(ResourceDiff {
 		gvk,
 		namespace,
