@@ -9,6 +9,7 @@ version.workspace = true
 [dependencies]
 libloading.workspace = true
 rtk-jsonnet-core.workspace = true
+rtk-jsonnet-eager.workspace = true
 rtk-spec.workspace = true
 serde.workspace = true
 serde_json.workspace = true

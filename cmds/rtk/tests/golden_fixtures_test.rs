@@ -143,6 +143,13 @@ fn discover_golden_envs() -> Vec<(String, PathBuf)> {
 
 	// Sort by name for consistent test ordering
 	envs.sort_by(|a, b| a.0.cmp(&b.0));
+
+	// `RTK_GOLDEN_FIXTURES=a,b` runs only the fixtures named, for working on a
+	// few at a time.
+	if let Ok(only) = std::env::var("RTK_GOLDEN_FIXTURES") {
+		let only: Vec<&str> = only.split(',').map(str::trim).collect();
+		envs.retain(|(name, _)| only.contains(&name.as_str()));
+	}
 	envs
 }
 
@@ -191,8 +198,9 @@ fn run_rtk_export(
 	});
 }
 
-/// Run a golden test comparing rtk export output against tk-generated golden files
-fn run_golden_test(env_path: &Path) {
+/// Run a golden test comparing rtk export output against tk-generated golden
+/// files, evaluating with `implementation` when one is given.
+fn run_golden_test(env_path: &Path, implementation: Option<&str>) {
 	let temp_dir = tempfile::TempDir::new().unwrap();
 	let output_dir = temp_dir.path();
 	let staged = tempfile::TempDir::new().unwrap();
@@ -210,6 +218,12 @@ fn run_golden_test(env_path: &Path) {
 	let suite_path = env_path.parent().expect("env_path should have a parent");
 	let (export_paths, mut extra_args) = load_fixture_export_config(suite_path, env_path);
 	extra_args.extend(["--parallel".to_string(), "1".to_string()]);
+	if let Some(implementation) = implementation {
+		extra_args.extend([
+			"--jsonnet-implementation".to_string(),
+			implementation.to_string(),
+		]);
+	}
 	run_rtk_export(&staged_env_path, output_dir, &export_paths, &extra_args);
 
 	// `manifest.json` is compared along with everything else: it is what a later
@@ -286,8 +300,46 @@ fn run_env_list_golden_test(env_path: &Path, golden_path: &Path) {
 
 #[test]
 fn test_all_golden_fixtures() {
-	let envs = discover_golden_envs();
+	run_golden_fixtures(discover_golden_envs(), None);
+}
 
+/// Whether a fixture chooses a Jsonnet implementation itself, which makes it
+/// a test of that choice: overriding it would test something else.
+#[cfg(feature = "go-jsonnet")]
+fn pins_an_implementation(env_path: &Path) -> bool {
+	walkdir::WalkDir::new(env_path)
+		.into_iter()
+		.filter_entry(|entry| entry.file_name() != "golden")
+		.filter_map(Result::ok)
+		.filter(|entry| entry.file_type().is_file())
+		.any(|entry| {
+			fs::read_to_string(entry.path()).is_ok_and(|contents| {
+				[
+					"exportJsonnetImplementation",
+					"jsonnetImplementation",
+					"jsonnet-implementation",
+				]
+				.iter()
+				.any(|setting| contents.contains(setting))
+			})
+		})
+}
+
+/// The same tk-generated goldens, with go-jsonnet evaluating instead of
+/// jrsonnet. tk itself evaluates with go-jsonnet, so nothing here may differ.
+#[cfg(feature = "go-jsonnet")]
+#[test]
+fn test_all_golden_fixtures_under_go_jsonnet() {
+	let (pinned, envs): (Vec<_>, Vec<_>) = discover_golden_envs()
+		.into_iter()
+		.partition(|(_, path)| pins_an_implementation(path));
+	for (name, _) in &pinned {
+		println!("not under go-jsonnet, as it chooses its own implementation: {name}");
+	}
+	run_golden_fixtures(envs, Some("go"));
+}
+
+fn run_golden_fixtures(envs: Vec<(String, PathBuf)>, implementation: Option<&str>) {
 	assert!(
 		!envs.is_empty(),
 		"No golden test environments found in rtk/tests/golden_envs/"
@@ -303,7 +355,7 @@ fn test_all_golden_fixtures() {
 	for (name, path) in &envs {
 		println!("\n=== Testing {} ===", name);
 		let result = std::panic::catch_unwind(|| {
-			run_golden_test(path);
+			run_golden_test(path, implementation);
 		});
 
 		match result {

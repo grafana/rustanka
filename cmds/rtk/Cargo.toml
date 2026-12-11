@@ -83,3 +83,7 @@ default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
 # Use the system allocator instead of mimalloc
 system-alloc = []
+# Embed go-jsonnet through CGo, so `--jsonnet-implementation go` evaluates with
+# the interpreter tk itself uses. Off by default: building it needs a Go
+# toolchain with CGo, and without it asking for go-jsonnet is an error.
+go-jsonnet = ["rtk-jsonnet/go-jsonnet", "rtk-environments/go-jsonnet"]

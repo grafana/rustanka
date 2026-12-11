@@ -29,6 +29,11 @@ impl From<serde_json::Error> for EvaluatorError {
 		Self(error.to_string())
 	}
 }
+impl serde::de::Error for EvaluatorError {
+	fn custom<T: fmt::Display>(message: T) -> Self {
+		Self(message.to_string())
+	}
+}
 impl core::EvaluatorError for EvaluatorError {
 	type Evaluator = Evaluator;
 	fn custom<T: fmt::Display>(message: T) -> Self {
@@ -120,11 +125,11 @@ impl CallbackContext {
 		let api = self.api;
 		let vm = self.vm;
 		if unsafe { (api.extract_null)(vm, ptr) } == 1 {
-			return Ok(Value(Json::Null));
+			return Ok(Value::new(Json::Null));
 		}
 		match unsafe { (api.extract_bool)(vm, ptr) } {
-			0 => return Ok(Value(Json::Bool(false))),
-			1 => return Ok(Value(Json::Bool(true))),
+			0 => return Ok(Value::new(Json::Bool(false))),
+			1 => return Ok(Value::new(Json::Bool(true))),
 			_ => {}
 		}
 		let mut number = 0.0;
@@ -139,11 +144,11 @@ impl CallbackContext {
 			} else {
 				Json::from(number)
 			};
-			return Ok(Value(json));
+			return Ok(Value::new(json));
 		}
 		let string = unsafe { (api.extract_string)(vm, ptr) };
 		if !string.is_null() {
-			return Ok(Value(Json::String(
+			return Ok(Value::new(Json::String(
 				unsafe { CStr::from_ptr(string) }
 					.to_string_lossy()
 					.into_owned(),
@@ -229,8 +234,8 @@ unsafe extern "C" fn native_callback(
 				unsafe { context.argument(arg) }
 			})
 			.collect::<Result<Vec<_>, _>>()?;
-		let value = (context.native.call)(&context.evaluator, Arguments(args))?;
-		context.result(&value.0)
+		let value = (context.native.call)(&context.evaluator, Arguments::new(args))?;
+		context.result(value.json())
 	}));
 	match result {
 		Ok(Ok(value)) => {
@@ -266,14 +271,18 @@ impl core::Function<Evaluator> for Memoize {
 		Some(&["key", "value"])
 	}
 	fn call(&self, _: &Evaluator, args: Arguments) -> Result<Value, EvaluatorError> {
-		let [key, value] = <[Value; 2]>::try_from(args.0)
+		let [key, value] = <[Value; 2]>::try_from(args.into_values())
 			.map_err(|_| EvaluatorError("rtkMemoize needs two arguments".into()))?;
 		let key = key
-			.0
+			.json()
 			.as_str()
 			.ok_or_else(|| EvaluatorError("rtkMemoize key must be a string".into()))?;
 		let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
-		Ok(Value(memo.entry(key.to_owned()).or_insert(value.0).clone()))
+		Ok(Value::new(
+			memo.entry(key.to_owned())
+				.or_insert_with(|| value.into_json())
+				.clone(),
+		))
 	}
 }
 
@@ -352,7 +361,7 @@ impl Evaluator {
 		drop(vm);
 		drop(contexts);
 		let output = output?;
-		Ok((self, Value(serde_json::from_str(&output)?)))
+		Ok((self, Value::new(serde_json::from_str(&output)?)))
 	}
 }
 impl core::Evaluator for Evaluator {
@@ -545,7 +554,7 @@ mod tests {
 		}
 		fn call(&self, _: &Evaluator, args: Arguments) -> Result<Value, EvaluatorError> {
 			let (left, right): (i32, i32) = Deserialize::deserialize(args)?;
-			Ok(Value(Json::from(left + right)))
+			Ok(Value::new(Json::from(left + right)))
 		}
 	}
 
@@ -575,7 +584,7 @@ mod tests {
 		}
 		fn call(&self, _: &Evaluator, args: Arguments) -> Result<Value, EvaluatorError> {
 			let (value,): (bool,) = Deserialize::deserialize(args)?;
-			Ok(Value(Json::Bool(!value)))
+			Ok(Value::new(Json::Bool(!value)))
 		}
 	}
 
@@ -601,8 +610,10 @@ mod tests {
 			(1, None)
 		}
 		fn call(&self, _: &Evaluator, args: Arguments) -> Result<Value, EvaluatorError> {
-			let [value] = <[Value; 1]>::try_from(args.0).expect("one parameter");
-			Ok(Value(serde_json::json!({"wrapped": [value.0, null, true]})))
+			let [value] = <[Value; 1]>::try_from(args.into_values()).expect("one parameter");
+			Ok(Value::new(
+				serde_json::json!({"wrapped": [value.into_json(), null, true]}),
+			))
 		}
 	}
 
@@ -617,7 +628,10 @@ mod tests {
 			.clone()
 			.evaluate_snippet("std.native('wrap')('hi')")
 			.unwrap();
-		assert_eq!(value.0, serde_json::json!({"wrapped": ["hi", null, true]}));
+		assert_eq!(
+			value.json(),
+			&serde_json::json!({"wrapped": ["hi", null, true]})
+		);
 		let error = evaluator
 			.evaluate_snippet("std.native('wrap')([1, 2])")
 			.err()
@@ -682,7 +696,9 @@ mod tests {
 			(0, None)
 		}
 		fn call(&self, _: &Evaluator, _: Arguments) -> Result<Value, EvaluatorError> {
-			Ok(Value(serde_json::json!({"good": [1], "bad\u{0}key": 2})))
+			Ok(Value::new(
+				serde_json::json!({"good": [1], "bad\u{0}key": 2}),
+			))
 		}
 	}
 

@@ -478,8 +478,8 @@ opened at runtime through its published C API. It is chosen by, most specific
 first: `--jsonnet-implementation c++` (or `reference`), a project's
 `tkrc.yaml`, then an environment's `exportJsonnetImplementation: c++`. A
 missing library, or any version but `v0.22.0`, fails the command; it never falls
-back to jrsonnet. `go` and `go-jsonnet` are accepted on the command line because
-`go` is tk's default, and mean no preference at all.
+back to jrsonnet. `go` and `go-jsonnet` select go-jsonnet (below), from any of
+the same three places.
 
 The C API returns manifested JSON, so the backend is eager: every visible field
 is forced, hidden fields are gone, and native functions only ever receive
@@ -493,6 +493,73 @@ this wrong swaps `lib/` and `vendor/` without any error at all.
 Its tests skip when the library is unavailable. CI builds `v0.22.0` from source
 and sets `RTK_REQUIRE_REFERENCE_JSONNET=1`, which turns a skip into a failure;
 set it locally too when working on this backend.
+
+### go-jsonnet
+
+`crates/rtk-jsonnet-go` embeds the interpreter tk itself uses, go-jsonnet
+`v0.22.0` (what Tanka v0.38.0 pins), through CGo. Glue in `go/` binds the Go VM
+API; the build script compiles it into a C shared library
+(`-buildmode=c-shared`) in `OUT_DIR`, which the crate embeds with
+`include_bytes!`, so rtk stays one file. It is chosen like the reference
+interpreter, most specific first: `--jsonnet-implementation go` (or
+`go-jsonnet`), a project's `tkrc.yaml`, then an environment's
+`exportJsonnetImplementation`. Unset still means jrsonnet.
+
+**It is behind the `go-jsonnet` feature, off by default**, on `rtk`,
+`rtk-environments`, `rtk-jsonnet` and the crate itself. Without it the build
+script does nothing — `go` is never looked for, `make test` included — and the
+crate builds as a stub whose types exist but which refuses to initialize, so
+the engine dispatches to it without any `cfg`. Asking for go-jsonnet in such a
+build fails and says how to rebuild; like the reference interpreter, it never
+falls back to jrsonnet. Building with the feature needs Go with CGo and a C
+compiler, and fetches the module through the usual proxy unless it is cached.
+A statically linked target (musl, by default) is refused at build time, since
+it cannot `dlopen`.
+
+**Go is only in the process once go-jsonnet is used.** Nothing links the
+library: the first `Implementation::new()` writes it to a `memfd_create` file
+and `dlopen`s `/proc/self/fd/<n>` (elsewhere, a private temporary file unlinked
+once open), once per process under a `OnceLock`, and never unloads it. Until
+then there is no Go runtime, no Go threads and no Go signal handlers, so a Rust
+stack overflow still reports `fatal runtime error: stack overflow`. It still
+does after Go is loaded, because Go forwards faults outside Go code to the
+handler it found. `crates/rtk-jsonnet-go/tests/runtime.rs` checks all of this
+in child processes; it was the reason for not linking a `c-archive`, whose
+runtime starts before `main` in every binary with the feature and displaced
+Rust's handler, turning every Rust stack overflow into a bare `SIGSEGV`.
+
+Requests cross as one JSON document and results come back in a buffer Go
+allocated and Rust hands back to Go's free function. Each evaluation builds its
+own VM, so there is no lock. A Go panic is recovered at the boundary; a Go
+*fatal* error (out of memory) still takes the process down.
+
+Import paths are reversed on the way in, as for libjsonnet: go-jsonnet's
+`FileImporter` searches its `JPaths` last first. Reversed, they are exactly the
+slice tk builds. Bindings are applied in the order given, because external
+variables and external code share one namespace in go-jsonnet. `import 'tk'`
+is served from memory ahead of the filesystem, as Tanka's importer does.
+
+**Tanka's native functions are rtk's own plugins**, registered with go-jsonnet
+as `NativeFunction`s that call back into Rust: the request names each one
+(name, parameters, id), Go marshals the manifested arguments to JSON and calls
+a function pointer through a trampoline in the cgo preamble, and Rust answers
+with JSON in a buffer it allocated and Go hands back. A Rust panic is caught
+before it reaches Go. A Go function called from C stays on the calling thread,
+so callbacks run on the thread that started the evaluation. They are dropped
+for `disableNativeFunctions` and for an environment asking for a jrsonnet
+binary, by the same engine rule as for every embedded implementation; an
+explicit `go` over such an environment therefore behaves exactly as an explicit
+`c++` does: that implementation's own output, without Tanka's natives.
+`rtkMemoize` is never registered: tk has no such function, and go-jsonnet
+forces a native's arguments before the call.
+
+The engine keeps the values of both eager backends as one `Eager` variant,
+remembering only which implementation produced each, and the value, array,
+object and serde adapters both implement live in `crates/rtk-jsonnet-eager`.
+
+With the feature, `cmds/rtk`'s golden fixtures run a second time under
+go-jsonnet, skipping the ones that choose an implementation themselves. The
+crate's README covers the rest, including what is untested off Linux.
 
 ## Common Issues
 

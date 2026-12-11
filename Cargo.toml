@@ -140,6 +140,8 @@ rtk-jsonnet = { path = "./crates/rtk-jsonnet", version = "0.5.0-pre99" }
 rtk-masterminds = { path = "./crates/rtk-masterminds", version = "0.5.0-pre99" }
 rtk-jsonnet-binary = { path = "./crates/rtk-jsonnet-binary", version = "0.5.0-pre99" }
 rtk-jsonnet-core = { path = "./crates/rtk-jsonnet-core", version = "0.5.0-pre99" }
+rtk-jsonnet-eager = { path = "./crates/rtk-jsonnet-eager", version = "0.5.0-pre99" }
+rtk-jsonnet-go = { path = "./crates/rtk-jsonnet-go", version = "0.5.0-pre99" }
 rtk-jsonnet-helm = { path = "./crates/rtk-jsonnet-helm", version = "0.5.0-pre99" }
 rtk-jsonnet-jrsonnet = { path = "./crates/rtk-jsonnet-jrsonnet", version = "0.5.0-pre99" }
 rtk-jsonnet-reference = { path = "./crates/rtk-jsonnet-reference", version = "0.5.0-pre99" }
@@ -165,8 +167,10 @@ tokio = { version = "1.49.0", features = [
 schemars = { version = "1.2.1", features = ["url2"] }
 semver = { version = "1.0.28", features = ["serde"] }
 walkdir = "2.5"
-# Opens the reference interpreter's libjsonnet at runtime.
+# Opens the reference interpreter's libjsonnet, and go-jsonnet, at runtime.
 libloading = "0.8.9"
+# memfd_create, for go-jsonnet's embedded library on Linux.
+libc = "0.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

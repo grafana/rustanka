@@ -1,0 +1,38 @@
+[package]
+name = "rtk-jsonnet-go"
+description = "go-jsonnet, built through CGo and opened by rtk at runtime"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+build = "build.rs"
+
+[features]
+# Builds the Go glue into a shared library and embeds it, to be opened the
+# first time go-jsonnet is used. Off by default, and nothing invokes Go without
+# it: the crate then builds as a stub whose `Implementation::new` explains how
+# to get the real thing.
+go-jsonnet = ["dep:libc", "dep:libloading", "dep:tempfile"]
+
+[dependencies]
+rtk-jsonnet-core.workspace = true
+rtk-jsonnet-eager.workspace = true
+rtk-spec.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+libloading = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
