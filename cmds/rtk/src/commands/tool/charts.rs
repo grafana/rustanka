@@ -225,7 +225,7 @@ fn vendor_impl(
 	cf::requirements_validate(&manifest.requires)?;
 
 	let mut expected_dirs = std::collections::HashSet::new();
-	let mut repositories_updated = false;
+	let mut synced_repos = std::collections::HashSet::new();
 
 	for r in &manifest.requires {
 		let chart_sub_dir = if r.directory.is_empty() {
@@ -251,11 +251,6 @@ fn vendor_impl(
 			let _ = std::fs::remove_dir_all(&chart_path);
 		}
 
-		if !repositories_updated {
-			helm::helm_repo_update(&repositories)?;
-			repositories_updated = true;
-		}
-
 		let repo_name = cf::parse_req_repo(&r.chart);
 		if !cf::repos_has_name(&repositories, repo_name) {
 			return Err(anyhow!(
@@ -263,6 +258,16 @@ fn vendor_impl(
 				repo_name,
 				r.chart
 			));
+		}
+
+		// Helm v4 fails the update if any repository in its config is unreachable.
+		if synced_repos.insert(repo_name) {
+			let repos: Vec<_> = repositories
+				.iter()
+				.filter(|repo| repo.name == repo_name)
+				.cloned()
+				.collect();
+			helm::helm_repo_update(&repos)?;
 		}
 
 		helm::helm_pull(&r.chart, &r.version, &repositories, &dir, &r.directory)?;

@@ -246,3 +246,134 @@ fn test_add_then_vendor() {
 	// Full vendor would run helm pull - run with: cargo test -p rtk --test charts_test test_add_then_vendor -- --ignored
 	// and RTK_TEST_HELM=1
 }
+
+#[cfg(unix)]
+mod repository_parity {
+	use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+
+	use super::*;
+
+	fn run_charts(root: &Path, command: &str) -> serde_json::Value {
+		let helm = root.join("helm");
+		// Model Helm v4 rejecting unrelated repositories in an index operation.
+		fs::write(
+			&helm,
+			r#"#!/bin/sh
+action=$1
+chart=$2
+shift
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --repository-config) config=$2; shift ;;
+    --destination) destination=$2; shift ;;
+  esac
+  shift
+done
+case "$action" in
+  repo|search)
+    case "$(cat "$config")" in
+      *broken.invalid*|*oci://*) exit 1 ;;
+    esac
+    if [ "$action" = search ]; then
+      echo '[{"name":"stable/remote","version":"1.1.0"}]'
+    else
+      echo update >> updates
+    fi
+    ;;
+  pull)
+    name=${chart##*/}
+    mkdir -p "$destination/$name"
+    printf 'version: 1.0.0\n' > "$destination/$name/Chart.yaml"
+    ;;
+  *) exit 1 ;;
+esac
+"#,
+		)
+		.unwrap();
+		fs::set_permissions(&helm, fs::Permissions::from_mode(0o755)).unwrap();
+		let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+			.current_dir(root)
+			.env("RTK_HELM_PATH", helm)
+			.args(["tool", "charts", command])
+			.output()
+			.unwrap();
+		assert!(
+			output.status.success(),
+			"{}",
+			String::from_utf8_lossy(&output.stderr)
+		);
+		if output.stdout.is_empty() {
+			serde_json::Value::Null
+		} else {
+			serde_json::from_slice(&output.stdout).unwrap()
+		}
+	}
+
+	fn project(requirements: &[&str]) -> tempfile::TempDir {
+		let root = tempfile::tempdir().unwrap();
+		let mut manifest = default_chartfile();
+		manifest.repositories.extend([
+			Repo {
+				name: "broken".into(),
+				url: "https://broken.invalid/charts".into(),
+				..Default::default()
+			},
+			Repo {
+				name: "registry".into(),
+				url: "oci://registry.example/charts".into(),
+				..Default::default()
+			},
+		]);
+		manifest.requires = requirements
+			.iter()
+			.map(|req| parse_req(req).unwrap())
+			.collect();
+		write_chartfile(&manifest, &root.path().join(cf::FILENAME)).unwrap();
+		root
+	}
+
+	#[test]
+	fn vendor_syncs_only_repositories_needed_for_pulls() {
+		let root = project(&[
+			"broken/local@1.0.0",
+			"stable/remote@1.0.0",
+			"stable/other@1.0.0",
+		]);
+		let local_chart = root.path().join("charts/local");
+		fs::create_dir_all(&local_chart).unwrap();
+		fs::write(local_chart.join("Chart.yaml"), "version: 1.0.0\n").unwrap();
+
+		run_charts(root.path(), "vendor");
+
+		assert!(local_chart.join("Chart.yaml").is_file());
+		assert!(root.path().join("charts/remote/Chart.yaml").is_file());
+		assert!(root.path().join("charts/other/Chart.yaml").is_file());
+		assert_eq!(
+			fs::read_to_string(root.path().join("updates")).unwrap(),
+			"update\n"
+		);
+	}
+
+	#[test]
+	fn version_check_isolates_indexed_repositories_and_preserves_oci_version() {
+		let root = project(&["stable/remote@1.0.0", "registry/oci@v2.0.0"]);
+		let result = run_charts(root.path(), "version-check");
+		assert_eq!(
+			result["stable/remote@1.0.0"]["latest_version"]["version"],
+			"1.1.0"
+		);
+		let oci = &result["registry/oci@v2.0.0"];
+		assert_eq!(oci["using_latest_version"], true);
+		assert!(oci.get("directory").is_none());
+		for field in [
+			"latest_version",
+			"latest_matching_major_version",
+			"latest_matching_minor_version",
+		] {
+			assert_eq!(oci[field]["name"], "registry/oci");
+			assert_eq!(oci[field]["version"], "v2.0.0");
+			assert!(oci[field].get("app_version").is_none());
+			assert_eq!(oci[field]["description"], "search did not return 1 version");
+		}
+	}
+}

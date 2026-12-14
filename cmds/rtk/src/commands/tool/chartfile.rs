@@ -86,7 +86,7 @@ pub type Requirements = Vec<Requirement>;
 pub struct ChartSearchVersion {
 	pub name: Option<String>,
 	pub version: Option<String>,
-	#[serde(rename = "app_version")]
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub app_version: Option<String>,
 	pub description: Option<String>,
 }
@@ -96,6 +96,7 @@ pub struct ChartSearchVersion {
 #[serde(rename_all = "snake_case")]
 pub struct RequiresVersionInfo {
 	pub name: Option<String>,
+	#[serde(skip_serializing_if = "Option::is_none")]
 	pub directory: Option<String>,
 	pub current_version: Option<String>,
 	pub using_latest_version: bool,
