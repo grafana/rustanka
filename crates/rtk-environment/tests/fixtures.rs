@@ -795,6 +795,21 @@ fn passes_top_level_arguments_that_override_those_defaults() {
 	);
 }
 
+/// Top level arguments reach the entrypoint by name, as tk's `buildEvalScript`
+/// forwards them (`replicas=replicas`). Passed by position, `replicas` would
+/// land in `mode` and leave `replicas` at its default.
+#[test]
+fn passes_only_the_top_level_arguments_given_by_name() {
+	let output = Output::new();
+	output.exported(fixture("test-export-tla-defaults").tla_code("replicas", "3"));
+
+	let config = output.read("tla-test/tla-defaults-config.yaml");
+	assert!(config.contains("mode: default"), "{config}");
+	let deployment = output.read("tla-test/tla-defaults-deployment.yaml");
+	assert!(deployment.contains("replicas: 3"), "{deployment}");
+	assert!(deployment.contains("mode: default"), "{deployment}");
+}
+
 #[test]
 fn exports_the_same_thing_however_many_environments_run_at_once() {
 	let mut exports = Vec::new();

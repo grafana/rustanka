@@ -11,6 +11,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
+	#[error("{0}")]
+	Evaluation(String),
+
 	#[error("running Jsonnet binary {executable}: {source}")]
 	Launch {
 		executable: PathBuf,
@@ -143,7 +146,7 @@ impl Evaluator {
 		if !stderr.is_empty() {
 			tracing::info!("{}", stderr.trim_end());
 		}
-		serde_json::from_slice(&output.stdout).map_err(|source| Error::Output {
+		rtk_jsonnet_eager::parse_json(&output.stdout).map_err(|source| Error::Output {
 			executable: self.executable,
 			source,
 		})

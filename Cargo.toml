@@ -167,10 +167,12 @@ tokio = { version = "1.49.0", features = [
 schemars = { version = "1.2.1", features = ["url2"] }
 semver = { version = "1.0.28", features = ["serde"] }
 walkdir = "2.5"
-# Opens the reference interpreter's libjsonnet, and go-jsonnet, at runtime.
+# Opens the reference interpreter's libjsonnet, and go-jsonnet off Linux, at runtime.
 libloading = "0.8.9"
-# memfd_create, for go-jsonnet's embedded library on Linux.
+# Signal handler queries, in go-jsonnet's process tests.
 libc = "0.2"
+# Reads the archive go-jsonnet's build script built.
+object = { version = "0.39.1", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

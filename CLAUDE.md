@@ -498,35 +498,67 @@ set it locally too when working on this backend.
 
 `crates/rtk-jsonnet-go` embeds the interpreter tk itself uses, go-jsonnet
 `v0.22.0` (what Tanka v0.38.0 pins), through CGo. Glue in `go/` binds the Go VM
-API; the build script compiles it into a C shared library
-(`-buildmode=c-shared`) in `OUT_DIR`, which the crate embeds with
-`include_bytes!`, so rtk stays one file. It is chosen like the reference
+API. How it reaches rtk is decided by the target and by nothing else. On
+Linux the build script compiles it into a C archive (`-buildmode=c-archive`)
+in `OUT_DIR`, which the crate links statically, so rtk stays one file, a fully
+static musl one included. On every other target (macOS, the BSDs, Android,
+illumos) it compiles it into a C shared library (`-buildmode=c-shared`), which
+the crate embeds and, on first use, writes to a private temporary file,
+`dlopen`s and unlinks, as rtk did everywhere before the archive. Both sit
+behind one set of function pointers in `src/ffi.rs`, so nothing above it knows
+which is in use, and no feature, option or environment variable chooses. It is chosen like the reference
 interpreter, most specific first: `--jsonnet-implementation go` (or
 `go-jsonnet`), a project's `tkrc.yaml`, then an environment's
 `exportJsonnetImplementation`. Unset still means jrsonnet.
 
 **It is behind the `go-jsonnet` feature, off by default**, on `rtk`,
 `rtk-environments`, `rtk-jsonnet` and the crate itself. Without it the build
-script does nothing — `go` is never looked for, `make test` included — and the
+script does nothing — `go` and `objcopy` are never looked for, `make test`
+included — and the
 crate builds as a stub whose types exist but which refuses to initialize, so
 the engine dispatches to it without any `cfg`. Asking for go-jsonnet in such a
 build fails and says how to rebuild; like the reference interpreter, it never
 falls back to jrsonnet. Building with the feature needs Go with CGo and a C
-compiler, and fetches the module through the usual proxy unless it is cached.
-A statically linked target (musl, by default) is refused at build time, since
-it cannot `dlopen`.
+compiler (and, for Linux, `objcopy`), and fetches the module through the usual
+proxy unless it is cached. Linux and the other Unixes are accepted; a
+statically linked target off Linux, or a non-Unix one, is refused. x86-64
+glibc and static musl are the only targets that have been run.
 
-**Go is only in the process once go-jsonnet is used.** Nothing links the
-library: the first `Implementation::new()` writes it to a `memfd_create` file
-and `dlopen`s `/proc/self/fd/<n>` (elsewhere, a private temporary file unlinked
-once open), once per process under a `OnceLock`, and never unloads it. Until
-then there is no Go runtime, no Go threads and no Go signal handlers, so a Rust
-stack overflow still reports `fatal runtime error: stack overflow`. It still
-does after Go is loaded, because Go forwards faults outside Go code to the
-handler it found. `crates/rtk-jsonnet-go/tests/runtime.rs` checks all of this
-in child processes; it was the reason for not linking a `c-archive`, whose
-runtime starts before `main` in every binary with the feature and displaced
-Rust's handler, turning every Rust stack overflow into a bare `SIGSEGV`.
+**The shared-library path has never been run on a non-Linux machine.** On
+Linux, `RUSTFLAGS='--cfg rtk_jsonnet_go_test_shared_library'` (with a separate
+`CARGO_TARGET_DIR`) makes the build script and the crate take it instead of
+the archive, so the crate's tests and the golden go-jsonnet pass run against
+it there. That cfg is a test hook for developers and CI, not a way to choose a
+loader. For macOS the path has only been type-checked, with the Go build
+stubbed out; it needs a macOS CI job that builds with the feature and runs the
+crate's tests.
+
+**Go's runtime only starts once go-jsonnet is used**, although its code is
+in every binary with the feature. Off Linux that is because the library is
+only opened then. On Linux, a Go C archive starts its runtime
+from a constructor before `main`, which put Go's threads and signal handlers
+into every process and displaced Rust's stack overflow handler, turning every
+Rust stack overflow into a bare `SIGSEGV`. So the build script renames that
+constructor's section (`.init_array` in the archive's `go.o`) to
+`rtk_jsonnet_go_init` with `objcopy`, which nothing runs, and checks the
+archive's shape, failing the build if any constructor is left or the renamed
+section is not one pointer to `_rt0_<goarch>_linux_lib`. The first
+`Implementation::new()` calls that entry itself, found through the linker's
+`__start_`/`__stop_` symbols, once per process under a `Once`, handing it an
+`argc`/`argv` laid out as the kernel lays them out for `main` (arguments, the
+environment as it is then, and an empty auxiliary vector, which makes Go read
+`/proc/self/auxv`). Until then there are no Go threads and Rust's own signal
+handlers, so a Rust stack overflow still reports `fatal runtime error: stack
+overflow`. It still does after Go has started, because Go forwards faults
+outside Go code to the handler it found.
+`crates/rtk-jsonnet-go/tests/runtime.rs` checks all of this in child
+processes, under either loader on Linux.
+
+**This relies on Go runtime internals**, verified against Go 1.26.4 (and the
+archive's shape and the entry's contract against 1.27.3): which section and
+symbol the constructor is, and what `_rt0_<arch>_lib` and `sysargs` do with
+`argc`/`argv`. The shape check catches the first changing, but not the second,
+so a Go upgrade means reading those again; the crate's README says where.
 
 Requests cross as one JSON document and results come back in a buffer Go
 allocated and Rust hands back to Go's free function. Each evaluation builds its
@@ -543,9 +575,14 @@ is served from memory ahead of the filesystem, as Tanka's importer does.
 as `NativeFunction`s that call back into Rust: the request names each one
 (name, parameters, id), Go marshals the manifested arguments to JSON and calls
 a function pointer through a trampoline in the cgo preamble, and Rust answers
-with JSON in a buffer it allocated and Go hands back. A Rust panic is caught
-before it reaches Go. A Go function called from C stays on the calling thread,
-so callbacks run on the thread that started the evaluation. They are dropped
+with JSON in a buffer it allocated and Go hands back, on every path, from a
+`defer` scheduled on receipt; lengths become a Go `int` only after a check. A
+Rust panic in a native function **aborts a release build**: the release profile
+is `panic = "abort"`, so Rust prints its panic message and the process dies of
+`SIGABRT` from inside the callback, as a panic anywhere in rtk would. Only an
+unwinding build catches it (unwinding into Go would be undefined behaviour) and
+turns it into the function's error. A Go function called from C stays on the
+calling thread, so callbacks run on the thread that started the evaluation. They are dropped
 for `disableNativeFunctions` and for an environment asking for a jrsonnet
 binary, by the same engine rule as for every embedded implementation; an
 explicit `go` over such an environment therefore behaves exactly as an explicit
@@ -553,13 +590,13 @@ explicit `go` over such an environment therefore behaves exactly as an explicit
 `rtkMemoize` is never registered: tk has no such function, and go-jsonnet
 forces a native's arguments before the call.
 
-The engine keeps the values of both eager backends as one `Eager` variant,
+The engine keeps the values of go-jsonnet, libjsonnet and external binaries as one `Eager` variant,
 remembering only which implementation produced each, and the value, array,
 object and serde adapters both implement live in `crates/rtk-jsonnet-eager`.
 
 With the feature, `cmds/rtk`'s golden fixtures run a second time under
 go-jsonnet, skipping the ones that choose an implementation themselves. The
-crate's README covers the rest, including what is untested off Linux.
+crate's README covers the rest, including which targets are untested.
 
 ## Common Issues
 

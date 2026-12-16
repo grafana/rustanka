@@ -1,15 +1,23 @@
 //! What Go's runtime does to the process, and when.
 //!
-//! The library is only opened when go-jsonnet is first used, so a process that
-//! never uses it must look exactly as it would without the feature: no Go
-//! library mapped, no Go threads, and Rust's own signal handlers — the ones
-//! that turn a stack overflow into `fatal runtime error: stack overflow` rather
-//! than a bare `SIGSEGV`. Once Go is loaded, it forwards faults outside Go code
-//! to the handler it found, which has to keep that working.
+//! Go is in every test binary here — linked in, or, where go-jsonnet is a
+//! shared library, embedded — but its runtime is only started when go-jsonnet
+//! is first used, so a process that never uses it must look exactly as it
+//! would without the feature: no Go threads, and Rust's own
+//! signal handlers — the ones that turn a stack overflow into `fatal runtime
+//! error: stack overflow` rather than a bare `SIGSEGV`. Once Go is running, it
+//! forwards faults outside Go code to the handler it found, which has to keep
+//! that working.
 //!
 //! Each check runs in a child process of its own, this test binary run again
 //! for just that test, because what is being checked is process-wide and the
 //! other tests load Go as they please.
+//!
+//! Linux is the only place these run, and there go-jsonnet is linked
+//! statically, unless the `rtk_jsonnet_go_test_shared_library` hook makes it
+//! the shared library every other target uses. Every check holds for both;
+//! the shared library adds one, that it is only mapped once it is used, and
+//! from one file.
 #![cfg(all(feature = "go-jsonnet", target_os = "linux"))]
 
 use std::env;
@@ -42,22 +50,16 @@ fn stderr(output: &Output) -> String {
 	String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-/// The library's mappings: an anonymous memory file named after it, or, where
-/// that could not be used, the temporary file it was written to.
-fn go_mappings() -> Vec<String> {
+/// The files the shared library is mapped from, by inode: the temporary file it
+/// was written to, unlinked once open.
+#[cfg(rtk_jsonnet_go_test_shared_library)]
+fn go_library_files() -> std::collections::BTreeSet<String> {
 	fs::read_to_string("/proc/self/maps")
 		.unwrap()
 		.lines()
-		.filter(|line| {
-			line.contains("/memfd:rtk-jsonnet-go")
-				|| (line.contains("/rtk-jsonnet-go-") && line.contains(".so"))
-		})
-		.map(str::to_owned)
+		.filter(|line| line.contains("/rtk-jsonnet-go-") && line.contains(".so"))
+		.filter_map(|line| line.split_whitespace().nth(4).map(str::to_owned))
 		.collect()
-}
-
-fn go_is_mapped() -> bool {
-	!go_mappings().is_empty()
 }
 
 fn threads() -> usize {
@@ -75,6 +77,29 @@ fn handler(signal: libc::c_int) -> usize {
 		);
 		current.sa_sigaction
 	}
+}
+
+/// The signals Go installs a handler for when it starts as a library: the
+/// synchronous ones, `SIGPIPE`, and the one it preempts goroutines with.
+const GO_HANDLES: [libc::c_int; 5] = [
+	libc::SIGSEGV,
+	libc::SIGBUS,
+	libc::SIGFPE,
+	libc::SIGPIPE,
+	libc::SIGURG,
+];
+
+/// Whether the process has the handlers any Rust binary has, and no others:
+/// Rust's stack overflow handler for `SIGSEGV` and `SIGBUS`, `SIGPIPE`
+/// ignored, and the defaults for the rest.
+fn has_only_rusts_handlers() -> bool {
+	let rusts = handler(libc::SIGSEGV);
+	rusts != libc::SIG_DFL
+		&& rusts != libc::SIG_IGN
+		&& handler(libc::SIGBUS) == rusts
+		&& handler(libc::SIGFPE) == libc::SIG_DFL
+		&& handler(libc::SIGPIPE) == libc::SIG_IGN
+		&& handler(libc::SIGURG) == libc::SIG_DFL
 }
 
 /// The overflowing thread's whole stack. Small and fixed, so that running out
@@ -141,56 +166,81 @@ fn evaluate_with_go(index: usize) -> serde_json::Value {
 }
 
 #[test]
-fn go_is_only_loaded_once_it_is_used() {
-	let Some(output) = in_child("go_is_only_loaded_once_it_is_used", || {
+fn go_only_starts_once_it_is_used() {
+	let Some(output) = in_child("go_only_starts_once_it_is_used", || {
 		// Whatever the test harness runs on: the main thread, and this
 		// test's own when it is not the main thread.
 		let before = threads();
-		assert!(!go_is_mapped());
-		assert_eq!(handler(libc::SIGURG), libc::SIG_DFL);
+		assert!(has_only_rusts_handlers());
+		#[cfg(rtk_jsonnet_go_test_shared_library)]
+		assert!(go_library_files().is_empty(), "not mapped before use");
 		let rusts_segv_handler = handler(libc::SIGSEGV);
-		assert_ne!(rusts_segv_handler, libc::SIG_DFL, "Rust installed one");
 
 		// Naming the types, building values and asking whether go-jsonnet
 		// was built in touch nothing.
 		assert!(Implementation::available());
 		let _ = Value::new(serde_json::Value::Null);
 		assert_eq!(threads(), before);
-		assert!(!go_is_mapped());
+		assert!(has_only_rusts_handlers());
 		assert_eq!(handler(libc::SIGSEGV), rusts_segv_handler);
-		assert_eq!(handler(libc::SIGURG), libc::SIG_DFL);
+		#[cfg(rtk_jsonnet_go_test_shared_library)]
+		assert!(go_library_files().is_empty(), "not mapped by naming types");
 
 		assert_eq!(evaluate_with_go(21), serde_json::json!(42));
-		assert!(go_is_mapped());
+		#[cfg(rtk_jsonnet_go_test_shared_library)]
+		assert_eq!(go_library_files().len(), 1, "mapped once used");
 		assert!(threads() > before, "Go started its threads");
-		assert_ne!(
-			handler(libc::SIGSEGV),
-			rusts_segv_handler,
-			"Go installed its own handler over Rust's"
-		);
-		println!(
-			"loaded: {before} threads before, {} after; mapped as {:?}",
-			threads(),
-			go_mappings()
-				.first()
-				.and_then(|line| line.split_whitespace().last())
-		);
+		let gos = handler(libc::SIGSEGV);
+		assert_ne!(gos, rusts_segv_handler, "Go installed its own handler");
+		for signal in GO_HANDLES {
+			assert_eq!(handler(signal), gos, "Go's handler for signal {signal}");
+		}
+		println!("started: {before} threads before, {} after", threads());
 	}) else {
 		return;
 	};
 	assert!(
-		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("loaded"),
+		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("started"),
+		"{}",
+		stderr(&output)
+	);
+}
+
+/// Go's runtime was never started, so nothing of it may be in the way at exit
+/// either.
+#[test]
+fn a_process_that_never_uses_go_exits_as_it_would_without_it() {
+	let Some(output) = in_child(
+		"a_process_that_never_uses_go_exits_as_it_would_without_it",
+		|| {
+			assert!(has_only_rusts_handlers());
+			#[cfg(rtk_jsonnet_go_test_shared_library)]
+			assert!(go_library_files().is_empty());
+			println!("unused");
+		},
+	) else {
+		return;
+	};
+	assert!(
+		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("unused"),
+		"{}",
+		stderr(&output)
+	);
+	assert!(
+		!stderr(&output).contains("goroutine"),
 		"{}",
 		stderr(&output)
 	);
 }
 
 #[test]
-fn a_rust_stack_overflow_is_rusts_to_report_while_go_is_not_loaded() {
+fn a_rust_stack_overflow_is_rusts_to_report_before_go_starts() {
 	let Some(output) = in_child(
-		"a_rust_stack_overflow_is_rusts_to_report_while_go_is_not_loaded",
+		"a_rust_stack_overflow_is_rusts_to_report_before_go_starts",
 		|| {
-			assert!(!go_is_mapped());
+			assert!(has_only_rusts_handlers());
+			#[cfg(rtk_jsonnet_go_test_shared_library)]
+			assert!(go_library_files().is_empty());
 			overflow_a_rust_stack();
 		},
 	) else {
@@ -202,12 +252,14 @@ fn a_rust_stack_overflow_is_rusts_to_report_while_go_is_not_loaded() {
 /// Go saves the handler it finds and forwards a fault outside Go code to it,
 /// so Rust still reports its own stack overflows once Go is running.
 #[test]
-fn a_rust_stack_overflow_is_rusts_to_report_after_go_is_loaded() {
+fn a_rust_stack_overflow_is_rusts_to_report_after_go_starts() {
 	let Some(output) = in_child(
-		"a_rust_stack_overflow_is_rusts_to_report_after_go_is_loaded",
+		"a_rust_stack_overflow_is_rusts_to_report_after_go_starts",
 		|| {
 			assert_eq!(evaluate_with_go(1), serde_json::json!(2));
-			assert!(go_is_mapped());
+			assert!(!has_only_rusts_handlers(), "Go is running");
+			#[cfg(rtk_jsonnet_go_test_shared_library)]
+			assert_eq!(go_library_files().len(), 1);
 			overflow_a_rust_stack();
 		},
 	) else {
@@ -216,15 +268,72 @@ fn a_rust_stack_overflow_is_rusts_to_report_after_go_is_loaded() {
 	assert_reported_by_rust(&output);
 }
 
-/// The first use races to open the library; every thread has to get the one
-/// library, opened once, and then evaluate as if alone.
+struct Boom;
+impl Function<Evaluator> for Boom {
+	fn argv(&self) -> (usize, Option<usize>) {
+		(0, None)
+	}
+	fn call(&self, _: &Evaluator, _: Arguments) -> Result<Value, EvaluatorError> {
+		panic!("the native function gave up")
+	}
+}
+
+/// rtk's release profile is `panic = "abort"`, under which a panic in a
+/// native function is not caught: it ends the process from inside Go's call
+/// back into Rust, as a panic anywhere else in rtk would.
+///
+/// Tests cannot be built to abort, so the child does what `panic = "abort"`
+/// does — runs the panic hook, then `abort()` — from the hook itself, before
+/// any unwinding could reach the catch. A binary built with `panic = "abort"`
+/// was checked by hand to behave exactly so: the same message, then SIGABRT,
+/// with nothing from Go's runtime and no hang.
+#[test]
+fn under_panic_abort_a_native_function_that_panics_aborts_the_process() {
+	let Some(output) = in_child(
+		"under_panic_abort_a_native_function_that_panics_aborts_the_process",
+		|| {
+			let report = std::panic::take_hook();
+			std::panic::set_hook(Box::new(move |info| {
+				report(info);
+				std::process::abort();
+			}));
+			let implementation = Implementation::new().unwrap();
+			let mut evaluator = implementation.create_evaluator();
+			evaluator.with_native_function("boom", Boom).unwrap();
+			let result = evaluator.evaluate_snippet("std.native('boom')()");
+			println!("returned: {:?}", result.map(|_| ()));
+		},
+	) else {
+		return;
+	};
+	let stderr = stderr(&output);
+	assert!(
+		stderr.contains("panicked at") && stderr.contains("the native function gave up"),
+		"{stderr}"
+	);
+	assert!(!stderr.contains("goroutine"), "Go reported it: {stderr}");
+	assert!(
+		!String::from_utf8_lossy(&output.stdout).contains("returned"),
+		"the evaluation returned: {stderr}"
+	);
+	assert_eq!(output.status.signal(), Some(libc::SIGABRT), "{stderr}");
+}
+
+/// The first use races to start Go's runtime. Every thread has to find it
+/// started once, and then evaluate as if alone. A second start would be fatal
+/// to Go (`fatal error: randinit twice`), so every evaluation succeeding and
+/// the process exiting cleanly is what shows it started exactly once — and
+/// from a thread that is not the main one, as rtk's workers are. Where
+/// go-jsonnet is a shared library, it must also have been opened once.
 #[test]
 fn many_threads_can_be_first_to_use_go_at_once() {
 	// A few dozen evaluations in all, each calling back into Rust.
 	const THREADS: usize = 8;
 	const ROUNDS: usize = 6;
 	let Some(output) = in_child("many_threads_can_be_first_to_use_go_at_once", || {
-		assert!(!go_is_mapped());
+		assert!(has_only_rusts_handlers());
+		#[cfg(rtk_jsonnet_go_test_shared_library)]
+		assert!(go_library_files().is_empty());
 		let barrier = std::sync::Arc::new(std::sync::Barrier::new(THREADS));
 		let threads: Vec<_> = (0..THREADS)
 			.map(|index| {
@@ -243,18 +352,20 @@ fn many_threads_can_be_first_to_use_go_at_once() {
 				.collect();
 			assert_eq!(thread.join().unwrap(), expected);
 		}
-		// Every mapping of the library is of the one file, by inode.
-		let opened: std::collections::BTreeSet<_> = go_mappings()
-			.iter()
-			.filter_map(|line| line.split_whitespace().nth(4).map(str::to_owned))
-			.collect();
-		assert_eq!(opened.len(), 1, "opened once: {opened:?}");
+		// Every mapping of the library is of the one file: opened once.
+		#[cfg(rtk_jsonnet_go_test_shared_library)]
+		assert_eq!(go_library_files().len(), 1, "opened once");
 		println!("evaluated");
 	}) else {
 		return;
 	};
 	assert!(
 		output.status.success() && String::from_utf8_lossy(&output.stdout).contains("evaluated"),
+		"{}",
+		stderr(&output)
+	);
+	assert!(
+		!stderr(&output).contains("fatal error"),
 		"{}",
 		stderr(&output)
 	);

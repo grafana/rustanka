@@ -28,6 +28,25 @@ mod serde_impl;
 
 pub use crate::serde_impl::{ValueDeserializer, ValueSerializer};
 
+/// Parse manifested JSON with the same depth bound on outputs and native arguments.
+pub fn parse_json<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, serde_json::Error> {
+	serde_json::from_slice(bytes).map_err(|error| {
+		// serde_json exposes the recursion error only through its Display implementation.
+		if error
+			.to_string()
+			.starts_with("recursion limit exceeded at line ")
+		{
+			serde::de::Error::custom(format_args!(
+				"JSON nesting limit of 128 reached at line {} column {}",
+				error.line(),
+				error.column()
+			))
+		} else {
+			error
+		}
+	})
+}
+
 /// Append `json`'s text to `buffer`, the way every eager value manifests.
 ///
 /// This is the parsed value serialized again, not the interpreter's original
@@ -270,4 +289,17 @@ impl<B> Arguments<B> {
 
 impl<B: Backend> core::Arguments for Arguments<B> {
 	type Evaluator = B::Evaluator;
+}
+
+#[cfg(test)]
+mod nesting_tests {
+	#[test]
+	fn explains_the_json_nesting_limit() {
+		let bytes = [vec![b'['; 300], vec![b'0'], vec![b']'; 300]].concat();
+		let error = super::parse_json::<serde_json::Value>(&bytes).unwrap_err();
+		assert!(
+			error.to_string().contains("JSON nesting limit of 128"),
+			"{error}"
+		);
+	}
 }

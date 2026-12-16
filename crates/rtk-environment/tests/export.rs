@@ -1817,3 +1817,174 @@ fn stops_the_whole_export_once_one_environment_cannot_be_written() {
 		"the other three were either exported or abandoned"
 	);
 }
+
+/// An engine evaluating with `options`.
+fn engine_with(options: rtk_jsonnet::Options) -> Engine {
+	Engine::new(rtk_jsonnet::Engine::new(options))
+}
+
+/// An inline environment whose entrypoint is a function, written to
+/// `environments/inline`.
+const INLINE_FUNCTION: &str = r"function(name='from-default') {
+	apiVersion: 'tanka.dev/v1alpha1',
+	kind: 'Environment',
+	metadata: { name: name },
+	spec: { namespace: 'inline' },
+	data: { config: { apiVersion: 'v1', kind: 'ConfigMap', metadata: { name: name } } },
+}";
+
+/// An entrypoint that is a function is called even when no top level argument
+/// was given, as tk's `buildEvalScript` calls it whenever `std.isFunction` says
+/// it is one (tk's `TestEvalWithOptionalTlas`). Left uncalled, discovery walks a
+/// function and finds no environment in it.
+#[test]
+fn discovers_an_inline_environment_that_is_a_function_without_arguments() {
+	let project = Project::new();
+	project.write("environments/inline/main.jsonnet", INLINE_FUNCTION);
+
+	let discovered = engine()
+		.discover_all(vec![project.path().join("environments/inline")])
+		.expect("discovery succeeds");
+	let names = discovered
+		.iter()
+		.map(|found| found.environment.metadata.name.as_deref())
+		.collect::<Vec<_>>();
+	assert_eq!(names, [Some("from-default")]);
+}
+
+/// The same holds for `eval -e`, whose expression indexes what the entrypoint
+/// builds rather than the function building it.
+#[test]
+fn eval_calls_an_entrypoint_that_is_a_function_without_arguments() {
+	let project = Project::new();
+	project.write("environments/inline/main.jsonnet", INLINE_FUNCTION);
+
+	let value = engine()
+		.eval(
+			&project.path().join("environments/inline"),
+			Some("metadata.name"),
+		)
+		.expect("the expression evaluates");
+	assert_eq!(value, "from-default");
+}
+
+/// A top level argument given to an entrypoint that is not a function is
+/// ignored, as Jsonnet ignores one given to a program that is not a function
+/// (tk's `TestTlaWithNonFunction`).
+#[test]
+fn eval_ignores_top_level_arguments_an_object_cannot_take() {
+	let project = Project::new();
+	project.write("environments/plain/main.jsonnet", "{ a: 'value' }");
+	let mut options = rtk_jsonnet::Options::default();
+	options.top_level_code.insert("foo".into(), "'bar'".into());
+
+	let value = engine_with(options)
+		.eval(&project.path().join("environments/plain"), Some("a"))
+		.expect("the expression evaluates");
+	assert_eq!(value, "value");
+}
+
+/// Arguments are forwarded by name, so giving only the second parameter
+/// leaves the first at its default.
+#[test]
+fn eval_forwards_top_level_arguments_by_name() {
+	let project = Project::new();
+	project.write(
+		"environments/function/main.jsonnet",
+		"function(first='default', second='default') { first: first, second: second }",
+	);
+	let mut options = rtk_jsonnet::Options::default();
+	options
+		.top_level_arguments
+		.insert("second".into(), "given".into());
+
+	let value = engine_with(options)
+		.eval(&project.path().join("environments/function"), Some("first"))
+		.expect("the expression evaluates");
+	assert_eq!(value, "default");
+}
+
+/// A name that is not valid UTF-8 cannot be written into the snippet importing
+/// it. Converted lossily, `\xff` becomes U+FFFD, which names a different file,
+/// so the snippet must refuse rather than import the sibling.
+#[cfg(unix)]
+#[test]
+fn refuses_an_entrypoint_whose_name_cannot_be_imported() {
+	use std::ffi::OsStr;
+	use std::os::unix::ffi::OsStrExt;
+
+	let project = Project::new();
+	let directory = project.path().join("environments/odd");
+	fs::create_dir_all(&directory).unwrap();
+	let unrepresentable = directory.join(OsStr::from_bytes(b"main\xff.jsonnet"));
+	let replacement = directory.join("main\u{FFFD}.jsonnet");
+	fs::write(&unrepresentable, "{ from: 'invalid-utf8' }").unwrap();
+	fs::write(&replacement, "{ from: 'replacement-character' }").unwrap();
+
+	let engine = engine();
+	// The sibling is fine on its own.
+	assert_eq!(
+		engine.eval(&replacement, Some("from")).unwrap(),
+		"replacement-character"
+	);
+
+	let error = engine
+		.eval(&unrepresentable, Some("from"))
+		.expect_err("the entrypoint cannot be imported");
+	assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+
+	let error = engine
+		.load_single(&unrepresentable, None)
+		.expect_err("the entrypoint cannot be imported");
+	assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+}
+
+/// The explanation tk gives an inline environment reading its own spec.
+const INLINE_SELF_REFERENCE: &str = "Using tk.env and std.extVar('tanka.dev/environment') is only \
+	supported for static environments. Directly access this data using standard Jsonnet instead.";
+
+/// An inline environment labelled from `std.extVar('tanka.dev/environment')`.
+/// Discovery has to read the label, so it is where this fails.
+const INLINE_READING_ITSELF: &str = r"{
+	apiVersion: 'tanka.dev/v1alpha1',
+	kind: 'Environment',
+	metadata: {
+		name: 'inline',
+		labels: { reads: std.extVar('tanka.dev/environment').metadata.name },
+	},
+	spec: { namespace: 'inline' },
+	data: {},
+}";
+
+/// Discovery binds `tanka.dev/environment` for an inline environment as loading
+/// does, as tk's `InlineLoader.Eval` binds it for `Peek` and `List` too, so
+/// reading it explains itself rather than naming an undefined variable.
+#[test]
+fn discovery_explains_an_inline_environment_reading_its_own_spec() {
+	let project = Project::new();
+	project.write("environments/inline/main.jsonnet", INLINE_READING_ITSELF);
+
+	let error = engine()
+		.discover_all(vec![project.path().join("environments/inline")])
+		.expect_err("an inline environment cannot read its spec");
+	assert!(error.to_string().contains(INLINE_SELF_REFERENCE), "{error}");
+}
+
+/// tk sets the variable after the user's bindings, so `--ext-code
+/// tanka.dev/environment=…` cannot stand in for it during discovery any more
+/// than during loading.
+#[test]
+fn discovery_binds_the_environment_over_the_users_binding() {
+	let project = Project::new();
+	project.write("environments/inline/main.jsonnet", INLINE_READING_ITSELF);
+	let mut options = rtk_jsonnet::Options::default();
+	options.ext_code.insert(
+		"tanka.dev/environment".into(),
+		"{ metadata: { name: 'user' } }".into(),
+	);
+
+	let error = engine_with(options)
+		.discover_all(vec![project.path().join("environments/inline")])
+		.expect_err("the user's binding is replaced");
+	assert!(error.to_string().contains(INLINE_SELF_REFERENCE), "{error}");
+}

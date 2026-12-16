@@ -361,7 +361,10 @@ impl Evaluator {
 		drop(vm);
 		drop(contexts);
 		let output = output?;
-		Ok((self, Value::new(serde_json::from_str(&output)?)))
+		Ok((
+			self,
+			Value::new(rtk_jsonnet_eager::parse_json(output.as_bytes())?),
+		))
 	}
 }
 impl core::Evaluator for Evaluator {
@@ -545,6 +548,26 @@ mod tests {
 			Deserialize::deserialize(context.create_deserializer(value.clone())).unwrap();
 		let transferred = raw.serialize(context.create_serializer()).unwrap();
 		assert_eq!(transferred.manifest().unwrap(), value.manifest().unwrap());
+	}
+
+	/// Exactly representable doubles that serde_json's default float parser
+	/// reads back as a neighbour; only `float_roundtrip` gets them right.
+	#[test]
+	fn awkward_decimals_are_read_back_exactly() {
+		let Some(implementation) = implementation() else {
+			return;
+		};
+		for number in [
+			"900719925474099.5",
+			"1.5426690634407265",
+			"0.09694700073489805",
+			"1.7976931348623157e308",
+		] {
+			let evaluator = core::Implementation::create_evaluator(&implementation);
+			let (_, value) = evaluator.evaluate_snippet(number).unwrap();
+			let expected: f64 = number.parse().unwrap();
+			assert_eq!(value.as_number(), Some(expected), "{number}");
+		}
 	}
 
 	struct Add;

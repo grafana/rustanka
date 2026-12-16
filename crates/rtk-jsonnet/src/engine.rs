@@ -314,7 +314,30 @@ impl Evaluator {
 		}
 	}
 
-	pub fn evaluate_snippet<S>(mut self, snippet: S) -> Result<Evaluation, Error>
+	pub fn evaluate_snippet<S>(self, snippet: S) -> Result<Evaluation, Error>
+	where
+		S: AsRef<str> + fmt::Debug,
+	{
+		self.evaluate_snippet_called(None, snippet)
+	}
+
+	/// Evaluate a snippet that diagnostics should call `filename`.
+	///
+	/// Only go-jsonnet is handed the name, as only Tanka's goimpl names the
+	/// snippets it evaluates. Every other implementation evaluates exactly as
+	/// [`Evaluator::evaluate_snippet`] does, its diagnostics included.
+	pub fn evaluate_named_snippet<S>(self, filename: &Path, snippet: S) -> Result<Evaluation, Error>
+	where
+		S: AsRef<str> + fmt::Debug,
+	{
+		self.evaluate_snippet_called(Some(filename), snippet)
+	}
+
+	fn evaluate_snippet_called<S>(
+		mut self,
+		filename: Option<&Path>,
+		snippet: S,
+	) -> Result<Evaluation, Error>
 	where
 		S: AsRef<str> + fmt::Debug,
 	{
@@ -329,10 +352,12 @@ impl Evaluator {
 				.evaluate_snippet(snippet)
 				.map(|(_, value)| Evaluation::Eager(EagerValue::reference(value)))
 				.map_err(Error::from),
-			ImplementationEvaluator::Go(evaluator) => evaluator
-				.evaluate_snippet(snippet)
-				.map(|(_, value)| Evaluation::Eager(EagerValue::go(value)))
-				.map_err(Error::from),
+			ImplementationEvaluator::Go(evaluator) => match filename {
+				Some(filename) => evaluator.evaluate_named_snippet(filename, snippet),
+				None => evaluator.evaluate_snippet(snippet),
+			}
+			.map(|(_, value)| Evaluation::Eager(EagerValue::go(value)))
+			.map_err(Error::from),
 			ImplementationEvaluator::Binary(evaluator) => evaluator
 				.evaluate_snippet(snippet.as_ref())
 				.map(|json| Evaluation::Eager(EagerValue::binary(json)))
@@ -499,6 +524,8 @@ impl fmt::Debug for ImplementationEvaluator {
 pub enum EagerImplementation {
 	/// The C++ interpreter, through libjsonnet.
 	Reference,
+	/// An external Jsonnet CLI.
+	Binary,
 	/// go-jsonnet, embedded through CGo and opened on first use.
 	Go,
 }
@@ -507,6 +534,7 @@ impl fmt::Display for EagerImplementation {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter.write_str(match self {
 			Self::Reference => "reference Jsonnet",
+			Self::Binary => "external Jsonnet binary",
 			Self::Go => "go-jsonnet",
 		})
 	}
@@ -519,6 +547,7 @@ impl EagerImplementation {
 		let message = message.to_string();
 		match self {
 			Self::Reference => rtk_jsonnet_reference::Error::Evaluation(message).into(),
+			Self::Binary => rtk_jsonnet_binary::Error::Evaluation(message).into(),
 			Self::Go => rtk_jsonnet_go::Error::Evaluation(message).into(),
 		}
 	}
@@ -529,6 +558,11 @@ impl EagerImplementation {
 pub struct EagerValue {
 	implementation: EagerImplementation,
 	json: Json,
+}
+
+thread_local! {
+	// Binary values share the reference serde adapter and its transfer slot.
+	static REFERENCE_ADAPTER_SOURCE: std::cell::Cell<EagerImplementation> = const { std::cell::Cell::new(EagerImplementation::Reference) };
 }
 
 impl EagerValue {
@@ -546,14 +580,15 @@ impl EagerValue {
 		}
 	}
 
-	/// What an external binary manifested. It is handled exactly as the
-	/// reference interpreter's values are — deserialized, captured and
-	/// attached by the same adapters — so it is labelled as one.
 	fn binary(json: Json) -> Self {
 		Self {
-			implementation: EagerImplementation::Reference,
+			implementation: EagerImplementation::Binary,
 			json,
 		}
+	}
+
+	pub fn into_json(self) -> Json {
+		self.json
 	}
 
 	/// Another value of the same implementation.
@@ -584,11 +619,18 @@ impl EagerValue {
 		T: serde::Deserialize<'de>,
 	{
 		match self.implementation {
-			EagerImplementation::Reference => {
+			implementation @ (EagerImplementation::Reference | EagerImplementation::Binary) => {
+				struct Restore(EagerImplementation);
+				impl Drop for Restore {
+					fn drop(&mut self) {
+						REFERENCE_ADAPTER_SOURCE.set(self.0);
+					}
+				}
+				let _restore = Restore(REFERENCE_ADAPTER_SOURCE.replace(implementation));
 				T::deserialize(rtk_jsonnet_reference::ValueDeserializer::from_value(
 					ReferenceValue::new(self.json),
 				))
-				.map_err(Error::from)
+				.map_err(|error| implementation.error(error))
 			}
 			EagerImplementation::Go => T::deserialize(
 				rtk_jsonnet_go::ValueDeserializer::from_value(GoValue::new(self.json)),
@@ -699,7 +741,10 @@ impl<'de> serde::Deserialize<'de> for RawEvaluationValue {
 					return Ok(RawEvaluationValue::Jrsonnet(RawValue::new(value)));
 				}
 				if let Some(value) = ReferenceValue::take_parked() {
-					return Ok(RawEvaluationValue::Eager(EagerValue::reference(value)));
+					return Ok(RawEvaluationValue::Eager(EagerValue {
+						implementation: REFERENCE_ADAPTER_SOURCE.get(),
+						json: value.into_json(),
+					}));
 				}
 				if let Some(value) = GoValue::take_parked() {
 					return Ok(RawEvaluationValue::Eager(EagerValue::go(value)));
@@ -1535,6 +1580,30 @@ impl Options {
 mod tests {
 	use super::*;
 	use std::fs;
+
+	#[cfg(unix)]
+	#[test]
+	fn binary_values_keep_their_provenance() {
+		let file = tempfile::NamedTempFile::new().unwrap();
+		fs::write(file.path(), "42").unwrap();
+		let engine = Engine::new(Options::default());
+		let value = engine
+			.create_evaluator_for(Some(&environment_spec(Some("binary:/bin/cat"))))
+			.evaluate_file(file.path())
+			.unwrap()
+			.into_value();
+		let EvaluationValue::Eager(eager) = &value else {
+			panic!("expected eager JSON")
+		};
+		assert_eq!(eager.implementation(), EagerImplementation::Binary);
+		let raw = value.clone().deserialize::<RawEvaluationValue>().unwrap();
+		assert!(
+			EvaluationValue::Eager(EagerValue::reference(ReferenceValue::new(Json::Null)))
+				.attach(raw.clone())
+				.is_err()
+		);
+		assert_eq!(value.attach(raw).unwrap().as_number(), Some(42.0));
+	}
 
 	#[test]
 	fn evaluates_composed_native_plugins() {

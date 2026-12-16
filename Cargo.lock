@@ -4841,6 +4841,7 @@ dependencies = [
 name = "rtk-jsonnet-binary"
 version = "0.5.0-pre99"
 dependencies = [
+ "rtk-jsonnet-eager",
  "serde_json",
  "thiserror 2.0.18",
  "tracing",
@@ -4869,6 +4870,7 @@ version = "0.5.0-pre99"
 dependencies = [
  "libc",
  "libloading",
+ "object 0.39.1",
  "rtk-jsonnet-core",
  "rtk-jsonnet-eager",
  "rtk-spec",

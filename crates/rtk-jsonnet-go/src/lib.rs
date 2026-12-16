@@ -1,10 +1,13 @@
 //! go-jsonnet, the interpreter Tanka itself uses, built through CGo.
 //!
-//! The Go glue in `go/` is built into a C shared library by the build script,
-//! but only with the `go-jsonnet` feature. The library is embedded in the crate
-//! and opened the first time an [`Implementation`] is constructed, so Go's
-//! runtime — its threads and its signal handlers — only ever exists in a
-//! process that asked for go-jsonnet. Without the feature this crate is a stub:
+//! The Go glue in `go/` is built by the build script, but only with the
+//! `go-jsonnet` feature. On Linux it is a C archive linked statically, with
+//! the constructor that would start Go's runtime before `main` neutralised;
+//! elsewhere it is a C shared library embedded in the crate. Either way Go's
+//! runtime is started the first time an [`Implementation`] is constructed —
+//! by calling its entry point, or by opening the library — so Go's runtime,
+//! its threads and its signal handlers, only ever runs in a process that asked
+//! for go-jsonnet. Without the feature this crate is a stub:
 //! every type exists, so the engine dispatching to it needs no conditional
 //! compilation, but [`Implementation::new`] fails with [`Error::Unavailable`],
 //! so nothing is ever evaluated.
@@ -34,8 +37,9 @@ pub enum Error {
 	)]
 	Unavailable,
 
-	/// The embedded library could not be written out or opened. Remembered:
-	/// the library is only ever opened once per process.
+	/// The embedded shared library could not be written out or opened, which
+	/// can only happen off Linux. Remembered: the library is only ever opened
+	/// once per process.
 	#[error("{0}")]
 	Load(String),
 
@@ -65,8 +69,8 @@ pub enum Error {
 /// go-jsonnet, ready to create evaluators.
 ///
 /// Holds no state: every evaluation builds a Go VM of its own. Constructing
-/// the first one is what opens the library, starting Go's runtime, and checks
-/// that it is the go-jsonnet expected.
+/// the first one is what starts Go's runtime, and checks that it is the
+/// go-jsonnet expected.
 #[derive(Clone, Debug)]
 pub struct Implementation {
 	_loaded: (),

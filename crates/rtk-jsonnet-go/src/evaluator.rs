@@ -146,7 +146,30 @@ struct NativeDeclaration<'a> {
 /// What is evaluated: a file, or a snippet with no file of its own.
 enum Entrypoint<'a> {
 	File(&'a Path),
-	Snippet(&'a str),
+	/// The code, and what diagnostics call it.
+	Snippet {
+		filename: SnippetFilename<'a>,
+		code: &'a str,
+	},
+}
+
+/// What a snippet is called in go-jsonnet's diagnostics.
+enum SnippetFilename<'a> {
+	/// `<anonymous>`, for a snippet the caller did not name, which is what
+	/// the other embedded implementations call every snippet.
+	Anonymous,
+	/// The name the caller gave, as Tanka's goimpl names each snippet after
+	/// the environment's base directory.
+	Named(&'a Path),
+}
+
+impl<'a> SnippetFilename<'a> {
+	fn as_str(&self) -> Result<&'a str, Error> {
+		match self {
+			SnippetFilename::Anonymous => Ok("<anonymous>"),
+			SnippetFilename::Named(path) => Evaluator::utf8(path, "the snippet's name"),
+		}
+	}
 }
 
 /// The request document `go/main.go` reads.
@@ -168,10 +191,6 @@ struct Snippet<'a> {
 	filename: &'a str,
 	code: &'a str,
 }
-
-/// What a snippet is called in go-jsonnet's diagnostics. Tanka names the
-/// environment's path here, which the evaluator interface does not carry.
-const SNIPPET_FILENAME: &str = "<anonymous>";
 
 /// Configuration for one evaluation; the Go VM itself only exists during
 /// [`Evaluator::evaluate`].
@@ -202,7 +221,7 @@ struct NativeCalls<'a> {
 impl NativeCalls<'_> {
 	#[cfg_attr(not(feature = "go-jsonnet"), allow(dead_code))]
 	fn call(&self, native: &Native, arguments: &[u8]) -> Result<Vec<u8>, String> {
-		let arguments: Vec<serde_json::Value> = serde_json::from_slice(arguments)
+		let arguments: Vec<serde_json::Value> = rtk_jsonnet_eager::parse_json(arguments)
 			.map_err(|error| format!("reading the arguments of {}: {error}", native.name))?;
 		let arguments = Arguments::new(arguments.into_iter().map(Value::new).collect());
 		let value = (native.call)(self.evaluator, arguments).map_err(|error| error.0)?;
@@ -278,10 +297,10 @@ impl Evaluator {
 			.collect::<Result<_, _>>()?;
 		let (file, snippet) = match entrypoint {
 			Entrypoint::File(path) => (Some(Self::utf8(path, "the entrypoint")?), None),
-			Entrypoint::Snippet(code) => (
+			Entrypoint::Snippet { filename, code } => (
 				None,
 				Some(Snippet {
-					filename: SNIPPET_FILENAME,
+					filename: filename.as_str()?,
 					code,
 				}),
 			),
@@ -313,7 +332,7 @@ impl Evaluator {
 	fn evaluate(self, entrypoint: Entrypoint<'_>) -> Result<(Self, Value), EvaluatorError> {
 		let request = self.request(&entrypoint)?;
 		let output = ffi::evaluate(&request, &NativeCalls { evaluator: &self })?;
-		let value = serde_json::from_str(&output).map_err(Error::Output)?;
+		let value = rtk_jsonnet_eager::parse_json(output.as_bytes()).map_err(Error::Output)?;
 		Ok((self, Value::new(value)))
 	}
 }
@@ -455,7 +474,21 @@ impl core::Evaluator for Evaluator {
 		self,
 		snippet: S,
 	) -> Result<(Self, Value), EvaluatorError> {
-		self.evaluate(Entrypoint::Snippet(snippet.as_ref()))
+		self.evaluate(Entrypoint::Snippet {
+			filename: SnippetFilename::Anonymous,
+			code: snippet.as_ref(),
+		})
+	}
+
+	fn evaluate_named_snippet<S: AsRef<str> + fmt::Debug>(
+		self,
+		filename: &Path,
+		snippet: S,
+	) -> Result<(Self, Value), EvaluatorError> {
+		self.evaluate(Entrypoint::Snippet {
+			filename: SnippetFilename::Named(filename),
+			code: snippet.as_ref(),
+		})
 	}
 }
 
@@ -584,6 +617,34 @@ mod tests {
 		assert_eq!(
 			error.to_string(),
 			"<anonymous>:1:6-7 Unexpected: \"}\" while parsing terminal\n\n{ a: }\n\n"
+		);
+	}
+
+	/// Tanka names each snippet after the environment's base directory, which
+	/// is a directory rather than a file and need not exist for go-jsonnet.
+	const SNIPPET_NAME: &str = "/projects/demo/environments/dev";
+
+	#[test]
+	fn a_named_snippet_is_named_in_a_runtime_error() {
+		let error = evaluator()
+			.evaluate_named_snippet(Path::new(SNIPPET_NAME), "error 'boom'")
+			.expect_err("an error");
+		assert_eq!(
+			error.to_string(),
+			format!("RUNTIME ERROR: boom\n\t{SNIPPET_NAME}:1:1-13\t$\n\tDuring evaluation\t\n")
+		);
+	}
+
+	#[test]
+	fn a_named_snippet_is_named_in_a_static_error() {
+		let error = evaluator()
+			.evaluate_named_snippet(Path::new(SNIPPET_NAME), "{ a: }")
+			.expect_err("a syntax error");
+		assert_eq!(
+			error.to_string(),
+			format!(
+				"{SNIPPET_NAME}:1:6-7 Unexpected: \"}}\" while parsing terminal\n\n{{ a: }}\n\n"
+			)
 		);
 	}
 
@@ -993,14 +1054,22 @@ mod tests {
 			"1e-300",
 			"1.7976931348623157e308",
 			"5e-324",
+			// Exactly representable, and still misread by serde_json's fast
+			// float parser: only `float_roundtrip` reads these back exactly.
+			"900719925474099.5",
+			"1.5426690634407265",
+			"0.09694700073489805",
 		] {
 			let snippet = format!(
 				"local n = {number}; local echoed = std.native('echo')(n, [n])[0]; \
-				 [echoed == n, std.toString(echoed), std.toString(n)]"
+				 [echoed == n, std.toString(echoed), std.toString(n), echoed]"
 			);
 			let result = evaluate_with(&natives, &snippet);
 			assert_eq!(result[0], json!(true), "{number}: {result}");
 			assert_eq!(result[1], result[2], "{number}: {result}");
+			// And go-jsonnet's output, read back by Rust, is the same double.
+			let expected: f64 = number.parse().unwrap();
+			assert_eq!(result[3].as_f64(), Some(expected), "{number}: {result}");
 		}
 
 		// Integers Rust hands back, however large, are doubles to Jsonnet.
@@ -1127,10 +1196,15 @@ mod tests {
 		assert!(error.contains("\tField \"field\"\t\n"), "{error}");
 	}
 
-	/// A panic in a native function must not unwind into Go. It becomes an
-	/// error the evaluation reports, and the process carries on.
+	/// In an unwinding build, a panic in a native function is caught before
+	/// it can unwind into Go. It becomes an error the evaluation reports, and
+	/// the process carries on.
+	///
+	/// This says nothing about release builds: they are `panic = "abort"`,
+	/// where the same panic ends the process, which `tests/runtime.rs` checks.
+	#[cfg(panic = "unwind")]
 	#[test]
-	fn a_native_function_that_panics_is_an_error() {
+	fn in_an_unwinding_build_a_native_function_that_panics_is_an_error() {
 		let natives = [(
 			"boom",
 			Native {

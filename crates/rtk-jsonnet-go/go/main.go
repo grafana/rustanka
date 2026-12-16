@@ -1,11 +1,19 @@
-// Package main is rtk's binding to go-jsonnet, built as a C shared library
-// that rtk embeds and opens the first time go-jsonnet is actually used.
+// Package main is rtk's binding to go-jsonnet. On Linux it is built as a C
+// archive that rtk links statically, and whose runtime rtk starts the first
+// time go-jsonnet is actually used; elsewhere it is built as a C shared
+// library that rtk embeds and opens at that moment. The source is the same
+// for both.
 //
 // The ABI is deliberately small. A request crosses as one JSON document
 // (pointer and length); the answer comes back as a status and a buffer the Go
 // side allocated with C.malloc, which Rust hands back to rtk_jsonnet_go_free
 // once it has copied it. Rust never frees Go's allocations itself, Go never
 // holds on to Rust's, and no Go pointer outlives the call it was passed to.
+//
+// Lengths cross as size_t and become a Go int only through borrow, which
+// refuses one that does not fit rather than letting it wrap. A buffer the
+// other side lent is released by a defer scheduled as soon as it is received,
+// so that no path out — an error, a panic — skips it.
 //
 // Every request gets a VM of its own, so evaluations on different threads
 // share nothing and need no lock.
@@ -43,9 +51,11 @@ static void rtk_jsonnet_go_release_native(
 import "C"
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"unsafe"
 
 	jsonnet "github.com/google/go-jsonnet"
@@ -115,6 +125,28 @@ type callbacks struct {
 	context unsafe.Pointer
 }
 
+// maxBuffer is the most either side accepts from the other: as much as a Go
+// int can count, and at most 1 TiB. That is far beyond anything an evaluation
+// can hold, and well inside what unsafe.Slice accepts on a 64-bit platform,
+// so a length past it is an ordinary error rather than a panic.
+const maxBuffer uint64 = min(1<<40, math.MaxInt)
+
+// borrow views length bytes at p, which the other side owns, as a slice.
+//
+// The length is checked before anything is read or allocated, so a nonsense
+// one costs nothing. A zero length is an empty slice whatever p is.
+func borrow(p unsafe.Pointer, length uint64) ([]byte, error) {
+	switch {
+	case length == 0:
+		return nil, nil
+	case length > maxBuffer:
+		return nil, fmt.Errorf("a buffer of %d bytes is more than the %d accepted", length, maxBuffer)
+	case p == nil:
+		return nil, fmt.Errorf("a buffer of %d bytes at NULL", length)
+	}
+	return unsafe.Slice((*byte)(p), int(length)), nil
+}
+
 // invoke calls native function id with arguments already marshalled to JSON,
 // and returns its JSON result or the error it reported.
 func (c callbacks) invoke(id uint64, arguments []byte) ([]byte, error) {
@@ -127,12 +159,26 @@ func (c callbacks) invoke(id uint64, arguments []byte) ([]byte, error) {
 		(*C.char)(unsafe.Pointer(unsafe.SliceData(arguments))), C.size_t(len(arguments)),
 		&out, &outLen,
 	)
-	var text []byte
-	if out != nil {
-		text = C.GoBytes(unsafe.Pointer(out), C.int(outLen))
+	return receive(status == nativeOK, unsafe.Pointer(out), uint64(outLen), func() {
 		C.rtk_jsonnet_go_release_native(c.release, c.context, out, outLen)
+	})
+}
+
+// receive copies the answer a native call lent, at p, and hands it back with
+// release exactly once, whatever happens to the copy. ok says whether it is
+// the function's JSON result or the message of its error.
+//
+// Free of cgo, so that its tests can lend it Go memory.
+func receive(ok bool, p unsafe.Pointer, length uint64, release func()) ([]byte, error) {
+	if p != nil {
+		defer release()
 	}
-	if status != nativeOK {
+	view, err := borrow(p, length)
+	if err != nil {
+		return nil, fmt.Errorf("reading a native function's answer: %w", err)
+	}
+	text := bytes.Clone(view)
+	if !ok {
 		return nil, errors.New(string(text))
 	}
 	return text, nil
@@ -190,8 +236,8 @@ func (r *request) vm(c callbacks) (*jsonnet.VM, error) {
 		}
 	}
 
-	if len(r.Natives) > 0 && c.call == nil {
-		return nil, fmt.Errorf("native functions were requested without a callback")
+	if len(r.Natives) > 0 && (c.call == nil || c.release == nil) {
+		return nil, fmt.Errorf("native functions were requested without both callbacks")
 	}
 	for _, n := range r.Natives {
 		vm.NativeFunction(n.function(c))
@@ -227,14 +273,13 @@ type internalError struct{ error }
 
 // answer copies text into a C allocation and stores it in *out.
 //
-// At least one byte is allocated, so that a successful empty answer is never
-// mistaken for a failed allocation.
+// It cannot panic, so the recovery in rtk_jsonnet_go_evaluate can always use
+// it: cgo's C.malloc never returns NULL (running out of memory is fatal, as
+// it is for Go's own allocations). At least one byte is allocated, so that
+// even an empty answer is a buffer that rtk_jsonnet_go_free accepts.
 func answer(text string, out **C.char, outLen *C.size_t) {
 	size := len(text)
 	buffer := C.malloc(C.size_t(max(size, 1)))
-	if buffer == nil {
-		panic("rtk-jsonnet-go: out of memory")
-	}
 	copy(unsafe.Slice((*byte)(buffer), size), text)
 	*out = (*C.char)(buffer)
 	*outLen = C.size_t(size)
@@ -271,7 +316,11 @@ func rtk_jsonnet_go_evaluate(
 	}()
 
 	// Borrowed for the length of the call only: Unmarshal copies what it keeps.
-	input := unsafe.Slice((*byte)(unsafe.Pointer(requestPtr)), int(requestLen))
+	input, err := borrow(unsafe.Pointer(requestPtr), uint64(requestLen))
+	if err != nil {
+		answer(fmt.Sprintf("reading the request: %v", err), out, outLen)
+		return statusInternal
+	}
 
 	var r request
 	if err := json.Unmarshal(input, &r); err != nil {
@@ -308,5 +357,5 @@ func rtk_jsonnet_go_free(buffer *C.char) {
 	C.free(unsafe.Pointer(buffer))
 }
 
-// A shared library built from package main still needs a main.
+// A C archive or shared library built from package main still needs a main.
 func main() {}

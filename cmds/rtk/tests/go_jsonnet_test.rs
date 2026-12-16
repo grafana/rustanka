@@ -162,3 +162,66 @@ fn a_project_can_ask_for_go_jsonnet() {
 		})
 	);
 }
+
+/// go-jsonnet names the snippet wrapping an entrypoint after the environment's
+/// base directory, as Tanka's goimpl does. For this environment, `tk eval -e a
+/// environments/dev` reports (tabs shown as spaces):
+///
+/// ```text
+/// RUNTIME ERROR: boom
+///     <root>/environments/dev/main.jsonnet:1:6-18    object <anonymous>
+///     <root>/environments/dev:3:3-9    $
+///     During evaluation
+///
+/// ```
+///
+/// rtk reports the same lines, except for where in the snippet the frame is:
+/// tk's wrapper puts `main.a` on a line of its own, rtk's puts it on the first
+/// line after the import, so its column depends on how long the path is.
+#[cfg(feature = "go-jsonnet")]
+#[test]
+fn eval_names_the_snippet_as_tk_does() {
+	let project = project();
+	fs::write(
+		project.path().join("environments/dev/main.jsonnet"),
+		"{ a: error 'boom' }",
+	)
+	.unwrap();
+	let output = rtk(
+		project.path(),
+		&[
+			"eval",
+			"-e",
+			"a",
+			"environments/dev",
+			"--jsonnet-implementation",
+			"go",
+		],
+	);
+	assert!(!output.status.success());
+	let stderr = String::from_utf8(output.stderr)
+		.unwrap()
+		.replace(&project.path().display().to_string(), "<root>");
+	let diagnostic = &stderr[stderr.find("RUNTIME ERROR").expect("a diagnostic")..];
+	let lines = diagnostic.lines().collect::<Vec<_>>();
+	// go-jsonnet ends its report with a newline, and tk prints a blank line
+	// after it too.
+	assert_eq!(lines.len(), 5, "{diagnostic}");
+	assert_eq!(lines[0], "RUNTIME ERROR: boom");
+	assert_eq!(
+		lines[1],
+		"\t<root>/environments/dev/main.jsonnet:1:6-18\tobject <anonymous>"
+	);
+	let (location, frame) = lines[2]
+		.split_once('\t')
+		.map(|(_, rest)| rest)
+		.and_then(|rest| rest.split_once('\t'))
+		.expect("a frame");
+	assert_eq!(frame, "$", "{diagnostic}");
+	assert!(
+		location.starts_with("<root>/environments/dev:1:"),
+		"{diagnostic}"
+	);
+	assert_eq!(lines[3], "\tDuring evaluation\t");
+	assert_eq!(lines[4], "");
+}

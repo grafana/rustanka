@@ -99,6 +99,24 @@ pub trait Evaluator: Sized {
 	) -> Result<(Self::Context, Self::Value), <Self as Evaluator>::Error>
 	where
 		S: AsRef<str> + fmt::Debug;
+
+	/// Evaluate a snippet that diagnostics should call `filename`.
+	///
+	/// This exists for go-jsonnet, which Tanka hands a name for every snippet it
+	/// evaluates. An implementation that names snippets its own way may ignore
+	/// `filename`, and by default does, so that its diagnostics are exactly
+	/// those of [`Evaluator::evaluate_snippet`].
+	fn evaluate_named_snippet<S>(
+		self,
+		filename: &Path,
+		snippet: S,
+	) -> Result<(Self::Context, Self::Value), <Self as Evaluator>::Error>
+	where
+		S: AsRef<str> + fmt::Debug,
+	{
+		let _ = filename;
+		self.evaluate_snippet(snippet)
+	}
 }
 
 pub trait EvaluatorError

@@ -13,20 +13,9 @@ use rtk_spec::canonical::Environment;
 use serde::Deserialize as _;
 
 use crate::discover::Candidate;
+use crate::engine::OwnSpec;
 use crate::export::{Error, LoadedEnvironment, OptionalData};
 use crate::{Discovered, Engine, Search};
-
-/// External variable Tanka exposes an environment's own spec through.
-const ENVIRONMENT_EXT_CODE: &str = "tanka.dev/environment";
-
-/// What an inline environment gets instead of its own spec.
-///
-/// An inline environment is declared by the Jsonnet being evaluated, so its spec
-/// is not known until after evaluation and cannot be handed to it. Tanka binds
-/// the external variable to an `error` anyway (`InlineLoader.Eval`), which costs
-/// nothing until something reads it and then says why it is empty rather than
-/// leaving Jsonnet to report an undefined external variable.
-const INLINE_ENVIRONMENT_EXT_CODE: &str = r#"error "Using tk.env and std.extVar('tanka.dev/environment') is only supported for static environments. Directly access this data using standard Jsonnet instead.""#;
 
 /// Selects a single inline environment by name, discarding the rest.
 ///
@@ -187,14 +176,10 @@ impl Engine {
 		options.apply(&mut evaluator)?;
 		evaluator.with_import_paths(jpath.import_paths.clone())?;
 		match &environment {
-			Some(found) => {
-				let spec = serde_json::to_string(&found.environment)?;
-				evaluator.with_external_code(ENVIRONMENT_EXT_CODE, &spec)?;
-			}
-			None => {
-				evaluator.with_external_code(ENVIRONMENT_EXT_CODE, INLINE_ENVIRONMENT_EXT_CODE)?;
-			}
+			Some(found) => OwnSpec::Static(&found.environment),
+			None => OwnSpec::Inline,
 		}
+		.bind::<Error>(&mut evaluator)?;
 
 		let evaluation = match expression {
 			// tk's `PatternEvalScript`: a leading bracket indexes `main`, and
@@ -202,12 +187,12 @@ impl Engine {
 			Some(expression) => {
 				let separator = if expression.starts_with('[') { "" } else { "." };
 				let script = format!("main{separator}{expression}");
-				evaluator.evaluate_snippet(self.entrypoint_snippet(&jpath.entrypoint, &script))?
+				self.evaluate_entrypoint(evaluator, &jpath, &script)?
 			}
 			None => evaluator.evaluate_file(jpath.entrypoint)?,
 		};
 
-		Engine::materialize(&evaluation.into_value())
+		Engine::materialize(evaluation.into_value())
 	}
 
 	/// Discover and evaluate exactly one environment or bare Jsonnet entrypoint.
@@ -318,10 +303,9 @@ impl Engine {
 		options.apply(&mut evaluator)?;
 		evaluator.with_import_paths(jpath.import_paths.clone())?;
 
-		let evaluation =
-			evaluator.evaluate_snippet(self.entrypoint_snippet(&jpath.entrypoint, "main"))?;
+		let evaluation = evaluator.evaluate_file(&jpath.entrypoint)?;
 
-		let data = Engine::materialize(&evaluation.into_value())?;
+		let data = Engine::materialize(evaluation.into_value())?;
 		LoadedEnvironment::bare(data)
 	}
 
@@ -341,27 +325,20 @@ impl Engine {
 		// declare theirs in the Jsonnet being evaluated, so only static ones have
 		// something to expose here; the rest get the error tk binds instead.
 		if discovered.is_static {
-			let spec = serde_json::to_string(&discovered.environment)?;
-			evaluator.with_external_code(ENVIRONMENT_EXT_CODE, &spec)?;
+			OwnSpec::Static(&discovered.environment)
 		} else {
-			evaluator.with_external_code(ENVIRONMENT_EXT_CODE, INLINE_ENVIRONMENT_EXT_CODE)?;
+			OwnSpec::Inline
 		}
+		.bind::<Error>(&mut evaluator)?;
 
-		let (selection, root) = match discovered.selected_by() {
-			// Selecting one of several inline environments has to happen inside
-			// Jsonnet, before anything is manifested: the environments that were
-			// not asked for should not be evaluated at all.
-			Some(name) => (
-				SINGLE_ENVIRONMENT_EVAL_SCRIPT.replace("%s", name),
-				"selected",
-			),
-			None => (String::new(), "main"),
+		let evaluation = if let Some(name) = discovered.selected_by() {
+			let selection = SINGLE_ENVIRONMENT_EVAL_SCRIPT.replace("%s", name);
+			self.evaluate_entrypoint(evaluator, jpath, &format!("{selection}selected"))?
+		} else {
+			evaluator.evaluate_file(&jpath.entrypoint)?
 		};
-		let script = format!("{selection}\n{root}");
-		let evaluation =
-			evaluator.evaluate_snippet(self.entrypoint_snippet(&jpath.entrypoint, &script))?;
 
-		Engine::materialize(&evaluation.into_value())
+		Engine::materialize(evaluation.into_value())
 	}
 }
 
