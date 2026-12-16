@@ -201,9 +201,12 @@ fn eval_names_the_snippet_as_tk_does() {
 		],
 	);
 	assert!(!output.status.success());
+	// rtk reports the path with its symlinks resolved, and macOS's temporary
+	// directory is behind one.
+	let root = project.path().canonicalize().unwrap();
 	let stderr = String::from_utf8(output.stderr)
 		.unwrap()
-		.replace(&project.path().display().to_string(), "<root>");
+		.replace(&root.display().to_string(), "<root>");
 	let diagnostic = &stderr[stderr.find("RUNTIME ERROR").expect("a diagnostic")..];
 	let lines = diagnostic.lines().collect::<Vec<_>>();
 	// go-jsonnet ends its report with a newline, and tk prints a blank line
