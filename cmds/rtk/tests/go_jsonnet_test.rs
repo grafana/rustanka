@@ -41,6 +41,8 @@ fn rtk(directory: &Path, arguments: &[&str]) -> Output {
 	Command::new(env!("CARGO_BIN_EXE_rtk"))
 		.current_dir(directory)
 		.args(arguments)
+		// A backtrace after the diagnostic is not part of what is compared.
+		.env("RUST_BACKTRACE", "0")
 		.output()
 		.expect("rtk runs")
 }
