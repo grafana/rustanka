@@ -1,0 +1,55 @@
+[package]
+name = "rtk-jsonnet-go"
+description = "go-jsonnet, built through CGo and started by rtk on first use"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+build = "build.rs"
+
+[features]
+# Builds the Go glue and puts it in rtk, with Go's runtime started the first
+# time go-jsonnet is used: on Linux as a C archive linked statically, whose
+# constructor objcopy neutralises; elsewhere as a shared library embedded in
+# the crate and opened on first use. Off by default, and nothing invokes Go or
+# objcopy without it: the crate then builds as a stub whose
+# `Implementation::new` explains how to get the real thing.
+go-jsonnet = ["dep:object", "dep:libloading", "dep:tempfile"]
+
+[dependencies]
+rtk-jsonnet-core.workspace = true
+rtk-jsonnet-eager.workspace = true
+rtk-spec.workspace = true
+serde.workspace = true
+# The interpreter's output is parsed here; without `float_roundtrip` some
+# decimals are read back as a neighbouring double.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+
+# Opening the embedded shared library, which is how go-jsonnet is loaded
+# everywhere but Linux. `rtk_jsonnet_go_test_shared_library` is a test-only
+# hook that makes a Linux build load it that way too; see the README.
+[target.'cfg(any(not(target_os = "linux"), rtk_jsonnet_go_test_shared_library))'.dependencies]
+libloading = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+
+[build-dependencies]
+# Checks the shape of the archive Go built for Linux. A build script cannot
+# tell at compile time what it will be building for, so this is compiled
+# with the feature whatever the target, and only used for Linux.
+object = { workspace = true, optional = true, features = [
+  "read_core",
+  "archive",
+  "elf",
+  "std",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true

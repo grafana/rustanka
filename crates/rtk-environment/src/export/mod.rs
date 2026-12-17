@@ -458,6 +458,9 @@ pub enum Error {
 	#[error("could not resolve the environment's import paths")]
 	JPath(#[from] rtk_jsonnet::jpath::Error),
 
+	#[error(transparent)]
+	UnrepresentableEntrypoint(#[from] crate::UnrepresentableEntrypoint),
+
 	#[error("no environments matched (name: {name:?}, selector: {selector:?})")]
 	NothingMatched {
 		name: Option<String>,
@@ -639,6 +642,7 @@ impl From<crate::Error> for Error {
 	fn from(error: crate::Error) -> Self {
 		match error {
 			crate::Error::Evaluation(error) => error.into(),
+			crate::Error::UnrepresentableEntrypoint(error) => error.into(),
 			error => Error::Discover(Box::new(Error::render(&error))),
 		}
 	}

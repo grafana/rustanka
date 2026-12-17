@@ -21,9 +21,9 @@ use crate::k8s::{
 
 #[derive(Clone, Debug, Default)]
 pub enum EvaluatorImplementation {
-	/// tk's own default, spelled out. rtk has no go-jsonnet, and asking for
-	/// tk's default is taken as asking for rtk's: no preference at all, so the
-	/// project's configuration still applies.
+	/// go-jsonnet, tk's own default, available when rtk is built with the
+	/// `go-jsonnet` feature. Asked for in a build without it, evaluating fails
+	/// and says how to get it.
 	Go,
 	Reference,
 	#[default]
@@ -32,17 +32,15 @@ pub enum EvaluatorImplementation {
 }
 
 impl EvaluatorImplementation {
-	/// The preference this choice puts in the options, if it expresses one.
-	pub(crate) fn rc_implementation(&self) -> Option<JsonentImplementationOrConfig> {
+	/// The preference this choice puts in the options.
+	pub(crate) fn rc_implementation(&self) -> JsonentImplementationOrConfig {
 		let implementation = match self {
-			Self::Go => return None,
+			Self::Go => JsonnetImplementation::GoJsonnet,
 			Self::Reference => JsonnetImplementation::Reference,
 			Self::Jrsonnet => JsonnetImplementation::Jrsonnet,
 			Self::Binary(path) => JsonnetImplementation::Binary(path.clone()),
 		};
-		Some(JsonentImplementationOrConfig::JsonnetImplementation(
-			implementation,
-		))
+		JsonentImplementationOrConfig::JsonnetImplementation(implementation)
 	}
 }
 
@@ -62,13 +60,7 @@ impl FromStr for EvaluatorImplementation {
 
 	fn from_str(value: &str) -> Result<Self, Self::Err> {
 		match value {
-			"go" | "go-jsonnet" => {
-				tracing::warn!(
-					"rtk has no go-jsonnet implementation; --jsonnet-implementation {value} \
-					 uses the project's configured implementation, or jrsonnet"
-				);
-				Ok(Self::Go)
-			}
+			"go" | "go-jsonnet" => Ok(Self::Go),
 			"c++" | "cxx" | "reference" => Ok(Self::Reference),
 			"jrsonnet" => Ok(Self::Jrsonnet),
 			value if value.starts_with("binary:") && value.len() > "binary:".len() => {
@@ -137,7 +129,7 @@ pub struct JsonnetArgs {
 	#[arg(short = 'V', long, value_parser = JsonnetArgs::parse_key_value)]
 	pub ext_str: Vec<(Box<str>, Box<str>)>,
 
-	/// Jsonnet implementation to use (c++, jrsonnet, or binary:<path>); defaults to the project's configuration. `go` is accepted for tk compatibility and expresses no preference
+	/// Jsonnet implementation to use (go, c++, jrsonnet, or binary:<path>); defaults to the project's configuration, then jrsonnet. `go` needs rtk built with the `go-jsonnet` feature
 	#[arg(long = "jsonnet-implementation")]
 	pub implementation: Option<EvaluatorImplementation>,
 
@@ -184,7 +176,7 @@ impl JsonnetArgs {
 		options.rc.spec.jsonnet_implementation = self
 			.implementation
 			.as_ref()
-			.and_then(EvaluatorImplementation::rc_implementation);
+			.map(EvaluatorImplementation::rc_implementation);
 		options
 	}
 }
@@ -432,6 +424,8 @@ mod tests {
 	#[test]
 	fn implementation_flag_reaches_options() {
 		for (flag, expected) in [
+			("go", JsonnetImplementation::GoJsonnet),
+			("go-jsonnet", JsonnetImplementation::GoJsonnet),
 			("reference", JsonnetImplementation::Reference),
 			("c++", JsonnetImplementation::Reference),
 			("jrsonnet", JsonnetImplementation::Jrsonnet),
@@ -498,11 +492,10 @@ mod tests {
 		assert!(Cli::try_parse_from(["rtk", "--jsonnet-implementation", "unknown"]).is_err());
 	}
 
-	/// tk's default, spelled out, is accepted rather than refused, and is no
-	/// preference at all: it neither selects a Go backend rtk does not have nor
-	/// overrides what the project asked for.
+	/// Either spelling of go-jsonnet on the command line is a request for it,
+	/// and like any other command-line choice it beats the project's.
 	#[test]
-	fn tks_default_implementation_leaves_the_choice_to_the_project() {
+	fn go_on_the_command_line_beats_the_projects_choice() {
 		let directory = tempfile::tempdir().unwrap();
 		std::fs::write(
 			directory.path().join("tkrc.yaml"),
@@ -515,11 +508,10 @@ mod tests {
 
 		for go in ["go", "go-jsonnet"] {
 			let args = Cli::try_parse_from(["rtk", "--jsonnet-implementation", go])
-				.expect("tk's default implementation");
-			let options = args.jsonnet.into_options();
-			assert!(options.rc.spec.jsonnet_implementation.is_none(), "{go}");
+				.expect("a valid implementation");
 			assert_eq!(
-				options
+				args.jsonnet
+					.into_options()
 					.for_project(&jpath)
 					.unwrap()
 					.rc
@@ -527,7 +519,7 @@ mod tests {
 					.jsonnet_implementation
 					.as_ref()
 					.map(JsonentImplementationOrConfig::implementation),
-				Some(&JsonnetImplementation::Reference),
+				Some(&JsonnetImplementation::GoJsonnet),
 				"{go}"
 			);
 		}

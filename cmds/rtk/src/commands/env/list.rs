@@ -26,7 +26,7 @@ pub struct ListArgs {
 	#[arg(long)]
 	pub json: bool,
 
-	/// Jsonnet implementation to use (c++, jrsonnet, or binary:<path>); defaults to the project's configuration. `go` is accepted for tk compatibility and expresses no preference
+	/// Jsonnet implementation to use (go, c++, jrsonnet, or binary:<path>); defaults to the project's configuration, then jrsonnet. `go` needs rtk built with the `go-jsonnet` feature
 	#[arg(long)]
 	pub jsonnet_implementation: Option<EvaluatorImplementation>,
 
@@ -76,7 +76,7 @@ impl ListArgs {
 		options.rc.spec.jsonnet_implementation = self
 			.jsonnet_implementation
 			.as_ref()
-			.and_then(EvaluatorImplementation::rc_implementation);
+			.map(EvaluatorImplementation::rc_implementation);
 		Ok(options)
 	}
 }
@@ -206,18 +206,33 @@ mod tests {
 			Some(&rtk_spec::canonical::JsonnetImplementation::Reference)
 		);
 
-		// Omitting the flag and giving tk's default are the same request.
-		for args in [&["rtk"][..], &["rtk", "--jsonnet-implementation", "go"][..]] {
-			let args = Cli::try_parse_from(args).expect("default implementation");
-			assert!(args
-				.args
-				.jsonnet_options()
-				.unwrap()
-				.rc
-				.spec
-				.jsonnet_implementation
-				.is_none());
+		for go in ["go", "go-jsonnet"] {
+			let args =
+				Cli::try_parse_from(["rtk", "--jsonnet-implementation", go]).expect("go-jsonnet");
+			assert_eq!(
+				args.args
+					.jsonnet_options()
+					.unwrap()
+					.rc
+					.spec
+					.jsonnet_implementation
+					.as_ref()
+					.map(JsonentImplementationOrConfig::implementation),
+				Some(&rtk_spec::canonical::JsonnetImplementation::GoJsonnet),
+				"{go}"
+			);
 		}
+
+		// Omitted, the choice is left to the project.
+		let args = Cli::try_parse_from(["rtk"]).expect("default implementation");
+		assert!(args
+			.args
+			.jsonnet_options()
+			.unwrap()
+			.rc
+			.spec
+			.jsonnet_implementation
+			.is_none());
 		assert!(Cli::try_parse_from(["rtk", "--jsonnet-implementation", "not-jsonnet"]).is_err());
 	}
 

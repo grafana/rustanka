@@ -15,11 +15,9 @@ use std::sync::Arc;
 
 mod core;
 mod native;
-mod serde;
 
 pub use core::{Evaluator, EvaluatorError, Flag};
-pub use native::{Arguments, Array, Object, Value};
-pub use serde::{ValueDeserializer, ValueSerializer};
+pub use native::{Arguments, Array, Object, Reference, Value, ValueDeserializer, ValueSerializer};
 
 use libloading::Library;
 use thiserror::Error;

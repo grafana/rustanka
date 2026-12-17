@@ -60,3 +60,76 @@ jobs:
           # Fail, rather than skip, any reference test that cannot find it.
           RTK_REQUIRE_REFERENCE_JSONNET: "1"
 
+
+  # go-jsonnet is behind a feature that is off by default, so nothing above
+  # builds or runs it. Each entry is one way it reaches rtk; see
+  # crates/rtk-jsonnet-go/README.md.
+  go-jsonnet:
+    name: go-jsonnet (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The C archive, linked statically and started on first use.
+          - name: linux-amd64
+            os: ubuntu-x64
+            golden: true
+          - name: linux-arm64
+            os: ubuntu-arm64
+            golden: true
+          # The loader every other target uses, run where there are runners
+          # for every pull request.
+          - name: linux-amd64, shared library
+            os: ubuntu-x64
+            golden: true
+            rustflags: --cfg rtk_jsonnet_go_test_shared_library
+          # The shared library, where it is the only loader.
+          - name: macos-arm64
+            os: macos-latest
+          # A fully static rtk, which only the archive can be in.
+          - name: linux-amd64, static musl
+            os: ubuntu-x64
+            target: x86_64-unknown-linux-musl
+            static: true
+    steps:
+      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11 # v4.1.4
+      - uses: actions-rust-lang/setup-rust-toolchain@1780873c7b576612439a134613cc4cc74ce5538c # v1.15.2
+        with:
+          target: ${{ matrix.target }}
+          # The default denies warnings; ours replaces it, or adds nothing.
+          rustflags: ${{ matrix.rustflags }}
+      # How rtk starts Go's runtime from the archive was verified against this
+      # Go; read the README before moving it.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: "1.26.4"
+          cache-dependency-path: crates/rtk-jsonnet-go/go/go.sum
+      - name: Install musl's C compiler
+        if: matrix.static
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          {
+            echo "CARGO_BUILD_TARGET=${{ matrix.target }}"
+            echo "CC_x86_64_unknown_linux_musl=musl-gcc"
+          } >> "$GITHUB_ENV"
+      - name: Test the binding
+        run: cargo test -p rtk-jsonnet-go --features go-jsonnet
+      - name: Test environments under go-jsonnet
+        run: cargo test -p rtk-environments --features go-jsonnet --test go
+      - name: Test rtk under go-jsonnet
+        run: cargo test -p rtk --features go-jsonnet --test go_jsonnet_test
+      - name: Run the golden fixtures under go-jsonnet
+        if: matrix.golden
+        run: cargo test -p rtk --features go-jsonnet --test golden_fixtures_test under_go_jsonnet
+      # The release profile is what ships: fat LTO, stripped, panic = "abort".
+      - name: Test a static release rtk under go-jsonnet
+        if: matrix.static
+        run: |
+          cargo test --release -p rtk --features go-jsonnet --test go_jsonnet_test
+          rtk="target/${CARGO_BUILD_TARGET}/release/rtk"
+          if readelf --program-headers --dynamic "$rtk" | grep -E 'INTERP|NEEDED'; then
+            echo "::error::$rtk is not statically linked"
+            exit 1
+          fi

@@ -7,7 +7,10 @@ use std::sync::{Arc, RwLock, Weak};
 
 use rtk_jsonnet_binary::Evaluator as BinaryEvaluator;
 use rtk_jsonnet_core::{
-	Context as _, Evaluator as _, FlagsExt, Function, Hidden, Implementation, RawValue, Value as _,
+	Evaluator as _, FlagsExt, Function, Hidden, Implementation, RawValue, Value as _,
+};
+use rtk_jsonnet_go::{
+	Evaluator as GoEvaluator, Implementation as GoImplementation, Value as GoValue,
 };
 use rtk_jsonnet_jrsonnet::{
 	Error as JrsonnetError, Evaluation as JrsonnetEvaluation, Evaluator as JrsonnetEvaluator,
@@ -23,6 +26,7 @@ use rtk_spec::canonical::{
 	EnvironmentSpec, JsonentImplementationOrConfig, JsonnetImplementation, Rc,
 };
 use rustc_hash::FxHashMap;
+use serde_json::Value as Json;
 use thiserror::Error;
 
 use crate::jpath::JPath;
@@ -38,6 +42,11 @@ pub enum Error {
 	#[error(transparent)]
 	Reference(#[from] rtk_jsonnet_reference::Error),
 
+	/// Including the one a build without go-jsonnet gives when it is asked
+	/// for, which says how to get it.
+	#[error(transparent)]
+	Go(#[from] rtk_jsonnet_go::Error),
+
 	#[error(transparent)]
 	Binary(#[from] rtk_jsonnet_binary::Error),
 
@@ -47,13 +56,11 @@ pub enum Error {
 	#[error("a jrsonnet context is unavailable for an external Jsonnet binary")]
 	JrsonnetContextOnBinary,
 
-	#[error(
-		"a jrsonnet-only native function cannot be installed on the reference Jsonnet evaluator"
-	)]
-	JrsonnetNativeOnReference,
+	#[error("a jrsonnet-only native function cannot be installed on the {0} evaluator")]
+	JrsonnetNativeOnEager(EagerImplementation),
 
-	#[error("a jrsonnet context is unavailable for the reference Jsonnet evaluator")]
-	JrsonnetContextOnReference,
+	#[error("a jrsonnet context is unavailable for the {0} evaluator")]
+	JrsonnetContextOnEager(EagerImplementation),
 
 	#[error(
 		"a raw value can only be attached to an evaluation by the implementation that captured it"
@@ -96,6 +103,12 @@ impl From<Infallible> for Error {
 impl From<rtk_jsonnet_reference::EvaluatorError> for Error {
 	fn from(error: rtk_jsonnet_reference::EvaluatorError) -> Self {
 		rtk_jsonnet_reference::Error::from(error).into()
+	}
+}
+
+impl From<rtk_jsonnet_go::EvaluatorError> for Error {
+	fn from(error: rtk_jsonnet_go::EvaluatorError) -> Self {
+		rtk_jsonnet_go::Error::from(error).into()
 	}
 }
 
@@ -185,15 +198,12 @@ impl JrsonnetContext {
 	}
 }
 
-/// Manifested JSON from libjsonnet or an external binary needs no live evaluator.
-#[derive(Clone, Debug)]
-pub struct ReferenceContext;
-
 macro_rules! call_implementation_evaluator_method {
     ($self:ident, $method:ident, $($argument:expr),* $(,)?) => {
         match $self.implementation_evaluator()? {
             ImplementationEvaluator::Jrsonnet(jrsonnet) => { jrsonnet.$method($($argument),*)?; }
             ImplementationEvaluator::Reference(reference) => { reference.$method($($argument),*)?; }
+            ImplementationEvaluator::Go(go) => { go.$method($($argument),*)?; }
             ImplementationEvaluator::Binary(binary) => { binary.$method($($argument),*); }
         }
     };
@@ -201,6 +211,7 @@ macro_rules! call_implementation_evaluator_method {
         match $evaluator {
             ImplementationEvaluator::Jrsonnet(jrsonnet) => { jrsonnet.$method($($argument),*)?; }
             ImplementationEvaluator::Reference(reference) => { reference.$method($($argument),*)?; }
+            ImplementationEvaluator::Go(go) => { go.$method($($argument),*)?; }
             ImplementationEvaluator::Binary(_) => {}
         }
     };
@@ -217,8 +228,12 @@ impl Evaluator {
 		self.implementation_evaluator()?;
 		match self.evaluator.expect("evaluator was populated") {
 			ImplementationEvaluator::Jrsonnet(evaluator) => Ok(JrsonnetContext(evaluator)),
-			ImplementationEvaluator::Reference(_) => Err(Error::JrsonnetContextOnReference),
 			ImplementationEvaluator::Binary(_) => Err(Error::JrsonnetContextOnBinary),
+			eager => Err(Error::JrsonnetContextOnEager(
+				eager
+					.eager()
+					.expect("only jrsonnet and binaries are not eager"),
+			)),
 		}
 	}
 
@@ -249,8 +264,12 @@ impl Evaluator {
 				evaluator.with_native_function(key, function)?;
 				Ok(self)
 			}
-			ImplementationEvaluator::Reference(_) => Err(Error::JrsonnetNativeOnReference),
 			ImplementationEvaluator::Binary(_) => Err(Error::NativeOnBinary),
+			eager => Err(Error::JrsonnetNativeOnEager(
+				eager
+					.eager()
+					.expect("only jrsonnet and binaries are not eager"),
+			)),
 		}
 	}
 
@@ -282,19 +301,43 @@ impl Evaluator {
 				.map_err(|error| JrsonnetError::Evaluator(error).into()),
 			ImplementationEvaluator::Reference(evaluator) => evaluator
 				.evaluate_file(path)
-				.map(|(_, value)| Evaluation::Reference {
-					context: ReferenceContext,
-					value,
-				})
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+				.map(|(_, value)| Evaluation::Eager(EagerValue::reference(value)))
+				.map_err(Error::from),
+			ImplementationEvaluator::Go(evaluator) => evaluator
+				.evaluate_file(path)
+				.map(|(_, value)| Evaluation::Eager(EagerValue::go(value)))
+				.map_err(Error::from),
 			ImplementationEvaluator::Binary(evaluator) => evaluator
 				.evaluate_file(path.as_ref())
-				.map(|value| Evaluation::Binary(ReferenceValue(value)))
+				.map(|json| Evaluation::Eager(EagerValue::binary(json)))
 				.map_err(Error::from),
 		}
 	}
 
-	pub fn evaluate_snippet<S>(mut self, snippet: S) -> Result<Evaluation, Error>
+	pub fn evaluate_snippet<S>(self, snippet: S) -> Result<Evaluation, Error>
+	where
+		S: AsRef<str> + fmt::Debug,
+	{
+		self.evaluate_snippet_called(None, snippet)
+	}
+
+	/// Evaluate a snippet that diagnostics should call `filename`.
+	///
+	/// Only go-jsonnet is handed the name, as only Tanka's goimpl names the
+	/// snippets it evaluates. Every other implementation evaluates exactly as
+	/// [`Evaluator::evaluate_snippet`] does, its diagnostics included.
+	pub fn evaluate_named_snippet<S>(self, filename: &Path, snippet: S) -> Result<Evaluation, Error>
+	where
+		S: AsRef<str> + fmt::Debug,
+	{
+		self.evaluate_snippet_called(Some(filename), snippet)
+	}
+
+	fn evaluate_snippet_called<S>(
+		mut self,
+		filename: Option<&Path>,
+		snippet: S,
+	) -> Result<Evaluation, Error>
 	where
 		S: AsRef<str> + fmt::Debug,
 	{
@@ -307,18 +350,25 @@ impl Evaluator {
 				.map_err(|error| JrsonnetError::Evaluator(error).into()),
 			ImplementationEvaluator::Reference(evaluator) => evaluator
 				.evaluate_snippet(snippet)
-				.map(|(_, value)| Evaluation::Reference {
-					context: ReferenceContext,
-					value,
-				})
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+				.map(|(_, value)| Evaluation::Eager(EagerValue::reference(value)))
+				.map_err(Error::from),
+			ImplementationEvaluator::Go(evaluator) => match filename {
+				Some(filename) => evaluator.evaluate_named_snippet(filename, snippet),
+				None => evaluator.evaluate_snippet(snippet),
+			}
+			.map(|(_, value)| Evaluation::Eager(EagerValue::go(value)))
+			.map_err(Error::from),
 			ImplementationEvaluator::Binary(evaluator) => evaluator
 				.evaluate_snippet(snippet.as_ref())
-				.map(|value| Evaluation::Binary(ReferenceValue(value)))
+				.map(|json| Evaluation::Eager(EagerValue::binary(json)))
 				.map_err(Error::from),
 		}
 	}
 
+	/// The implementation to evaluate with, most specific request first: the
+	/// command line or the project's `tkrc.yaml` (already merged into the
+	/// options, the command line winning), then the environment's own
+	/// `exportJsonnetImplementation`. [`None`] means jrsonnet.
 	fn selected_implementation(&self) -> Option<&JsonentImplementationOrConfig> {
 		if let Some(implementation) = &self.options.rc.spec.jsonnet_implementation {
 			return Some(implementation);
@@ -326,7 +376,6 @@ impl Evaluator {
 		self.environment
 			.as_ref()
 			.and_then(|spec| spec.export_jsonnet_implementation.as_ref())
-			.filter(|configured| configured.implementation() != &JsonnetImplementation::GoJsonnet)
 	}
 
 	fn implementation_evaluator(&mut self) -> Result<&mut ImplementationEvaluator, Error> {
@@ -388,7 +437,8 @@ impl Evaluator {
 		// tk drops Tanka's native functions for an environment evaluated by a
 		// jrsonnet binary, which knows nothing about them, so an environment that
 		// asks for one has to lose them here as well — it may well be written to
-		// notice their absence and fall back.
+		// notice their absence and fall back. That holds whichever embedded
+		// implementation evaluates it.
 		let native_functions = !self.options.rc.spec.disable_native_functions
 			&& !self
 				.environment
@@ -406,6 +456,11 @@ impl Evaluator {
 				ImplementationEvaluator::Reference(reference) => {
 					reference.with_rtk_memoize()?;
 				}
+				// Never under go-jsonnet: stock tk has no such function, and
+				// go-jsonnet forces a native function's arguments before calling
+				// it, so the value it exists to avoid computing would be computed
+				// anyway.
+				ImplementationEvaluator::Go(_) => {}
 				ImplementationEvaluator::Binary(_) => {
 					unreachable!("external binary was created above")
 				}
@@ -427,10 +482,26 @@ impl Evaluator {
 	}
 }
 
+// One per evaluator, and never moved about: boxing the large ones would only
+// add an allocation to every evaluation.
+#[allow(clippy::large_enum_variant)]
 enum ImplementationEvaluator {
 	Jrsonnet(JrsonnetEvaluator),
 	Reference(ReferenceEvaluator),
+	Go(GoEvaluator),
 	Binary(BinaryEvaluator),
+}
+
+impl ImplementationEvaluator {
+	/// Which embedded eager implementation this is, or [`None`] for jrsonnet
+	/// and external binaries.
+	fn eager(&self) -> Option<EagerImplementation> {
+		match self {
+			Self::Jrsonnet(_) | Self::Binary(_) => None,
+			Self::Reference(_) => Some(EagerImplementation::Reference),
+			Self::Go(_) => Some(EagerImplementation::Go),
+		}
+	}
 }
 
 impl fmt::Debug for ImplementationEvaluator {
@@ -438,7 +509,133 @@ impl fmt::Debug for ImplementationEvaluator {
 		match self {
 			Self::Jrsonnet(value) => value.fmt(formatter),
 			Self::Reference(_) => formatter.write_str("ReferenceEvaluator"),
+			Self::Go(evaluator) => evaluator.fmt(formatter),
 			Self::Binary(value) => value.fmt(formatter),
+		}
+	}
+}
+
+/// An implementation that hands back manifested JSON rather than live values.
+///
+/// Its values are all alike — plain JSON, every visible field forced, hidden
+/// fields gone — so the engine represents them once, as an [`EagerValue`],
+/// and only remembers which implementation produced one.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum EagerImplementation {
+	/// The C++ interpreter, through libjsonnet.
+	Reference,
+	/// An external Jsonnet CLI.
+	Binary,
+	/// go-jsonnet, embedded through CGo and opened on first use.
+	Go,
+}
+
+impl fmt::Display for EagerImplementation {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str(match self {
+			Self::Reference => "reference Jsonnet",
+			Self::Binary => "external Jsonnet binary",
+			Self::Go => "go-jsonnet",
+		})
+	}
+}
+
+impl EagerImplementation {
+	/// An error about a value of this implementation's, as it would have
+	/// raised it.
+	fn error(self, message: impl fmt::Display) -> Error {
+		let message = message.to_string();
+		match self {
+			Self::Reference => rtk_jsonnet_reference::Error::Evaluation(message).into(),
+			Self::Binary => rtk_jsonnet_binary::Error::Evaluation(message).into(),
+			Self::Go => rtk_jsonnet_go::Error::Evaluation(message).into(),
+		}
+	}
+}
+
+/// A value an eager implementation evaluated, and which one did.
+#[derive(Clone, Debug)]
+pub struct EagerValue {
+	implementation: EagerImplementation,
+	json: Json,
+}
+
+thread_local! {
+	// Binary values share the reference serde adapter and its transfer slot.
+	static REFERENCE_ADAPTER_SOURCE: std::cell::Cell<EagerImplementation> = const { std::cell::Cell::new(EagerImplementation::Reference) };
+}
+
+impl EagerValue {
+	fn reference(value: ReferenceValue) -> Self {
+		Self {
+			implementation: EagerImplementation::Reference,
+			json: value.into_json(),
+		}
+	}
+
+	fn go(value: GoValue) -> Self {
+		Self {
+			implementation: EagerImplementation::Go,
+			json: value.into_json(),
+		}
+	}
+
+	fn binary(json: Json) -> Self {
+		Self {
+			implementation: EagerImplementation::Binary,
+			json,
+		}
+	}
+
+	pub fn into_json(self) -> Json {
+		self.json
+	}
+
+	/// Another value of the same implementation.
+	fn sibling(&self, json: Json) -> Self {
+		Self {
+			implementation: self.implementation,
+			json,
+		}
+	}
+
+	pub fn implementation(&self) -> EagerImplementation {
+		self.implementation
+	}
+
+	pub fn json(&self) -> &Json {
+		&self.json
+	}
+
+	fn manifest_into(&self, buffer: &mut String) -> Result<(), Error> {
+		rtk_jsonnet_eager::manifest_into(&self.json, buffer)
+			.map_err(|error| self.implementation.error(error))
+	}
+
+	/// Deserialize through the implementation's own deserializer, which is the
+	/// one that can capture a [`RawValue`] and say whose it is.
+	fn deserialize<'de, T>(self) -> Result<T, Error>
+	where
+		T: serde::Deserialize<'de>,
+	{
+		match self.implementation {
+			implementation @ (EagerImplementation::Reference | EagerImplementation::Binary) => {
+				struct Restore(EagerImplementation);
+				impl Drop for Restore {
+					fn drop(&mut self) {
+						REFERENCE_ADAPTER_SOURCE.set(self.0);
+					}
+				}
+				let _restore = Restore(REFERENCE_ADAPTER_SOURCE.replace(implementation));
+				T::deserialize(rtk_jsonnet_reference::ValueDeserializer::from_value(
+					ReferenceValue::new(self.json),
+				))
+				.map_err(|error| implementation.error(error))
+			}
+			EagerImplementation::Go => T::deserialize(
+				rtk_jsonnet_go::ValueDeserializer::from_value(GoValue::new(self.json)),
+			)
+			.map_err(Error::from),
 		}
 	}
 }
@@ -446,11 +643,7 @@ impl fmt::Debug for ImplementationEvaluator {
 #[derive(Debug)]
 pub enum Evaluation {
 	Jrsonnet(JrsonnetEvaluation),
-	Reference {
-		context: ReferenceContext,
-		value: ReferenceValue,
-	},
-	Binary(ReferenceValue),
+	Eager(EagerValue),
 }
 
 impl Evaluation {
@@ -463,13 +656,7 @@ impl Evaluation {
 					value,
 				}
 			}
-			Evaluation::Reference { context, value } => {
-				EvaluationValue::Reference { context, value }
-			}
-			Evaluation::Binary(value) => EvaluationValue::Reference {
-				context: ReferenceContext,
-				value,
-			},
+			Evaluation::Eager(value) => EvaluationValue::Eager(value),
 		}
 	}
 }
@@ -481,9 +668,7 @@ impl serde::Serialize for Evaluation {
 	{
 		match self {
 			Evaluation::Jrsonnet(evaluation) => evaluation.serialize(serializer),
-			Evaluation::Reference { value, .. } | Evaluation::Binary(value) => {
-				value.serialize(serializer)
-			}
+			Evaluation::Eager(value) => value.json.serialize(serializer),
 		}
 	}
 }
@@ -496,10 +681,7 @@ pub enum EvaluationValue {
 		value: rtk_jsonnet_jrsonnet::Value,
 		evaluation: StdRc<JrsonnetEvaluation>,
 	},
-	Reference {
-		context: ReferenceContext,
-		value: ReferenceValue,
-	},
+	Eager(EagerValue),
 }
 
 impl serde::Serialize for EvaluationValue {
@@ -514,7 +696,7 @@ impl serde::Serialize for EvaluationValue {
 			EvaluationValue::Jrsonnet { evaluation, value } => {
 				evaluation.with_context(|_| value.serialize(serializer))
 			}
-			EvaluationValue::Reference { value, .. } => value.serialize(serializer),
+			EvaluationValue::Eager(value) => value.json.serialize(serializer),
 		}
 	}
 }
@@ -530,7 +712,9 @@ impl serde::Serialize for EvaluationValue {
 #[derive(Clone, Debug, Default)]
 pub enum RawEvaluationValue {
 	Jrsonnet(RawValue<rtk_jsonnet_jrsonnet::Value>),
-	Reference(RawValue<ReferenceValue>),
+	/// An eager value is plain JSON, so capturing one is simply keeping it,
+	/// along with which implementation it came from.
+	Eager(EagerValue),
 	/// Nothing was captured, because there was nothing to capture — a field
 	/// left to its default. It belongs to no implementation, so it attaches to
 	/// any evaluation as that evaluation's `null`.
@@ -557,7 +741,13 @@ impl<'de> serde::Deserialize<'de> for RawEvaluationValue {
 					return Ok(RawEvaluationValue::Jrsonnet(RawValue::new(value)));
 				}
 				if let Some(value) = ReferenceValue::take_parked() {
-					return Ok(RawEvaluationValue::Reference(RawValue::new(value)));
+					return Ok(RawEvaluationValue::Eager(EagerValue {
+						implementation: REFERENCE_ADAPTER_SOURCE.get(),
+						json: value.into_json(),
+					}));
+				}
+				if let Some(value) = GoValue::take_parked() {
+					return Ok(RawEvaluationValue::Eager(EagerValue::go(value)));
 				}
 				Err(E::custom(
 					"a raw value can only be deserialized by the jsonnet implementation that produced it",
@@ -583,7 +773,7 @@ impl serde::Serialize for RawEvaluationValue {
 	{
 		match self {
 			RawEvaluationValue::Jrsonnet(value) => value.serialize(serializer),
-			RawEvaluationValue::Reference(value) => value.serialize(serializer),
+			RawEvaluationValue::Eager(value) => value.json.serialize(serializer),
 			RawEvaluationValue::Absent => serializer.serialize_unit(),
 		}
 	}
@@ -611,14 +801,14 @@ impl EvaluationValue {
 	/// came from. Returns [`None`] when called outside a deserialization, where
 	/// there is no context to pair it with.
 	///
-	/// Only jrsonnet deserializes inside a live context. A reference value is
+	/// Only jrsonnet deserializes inside a live context. An eager value is
 	/// plain JSON with nothing to pair it with, so it always returns [`None`];
 	/// use [`EvaluationValue::attach`] for it instead.
 	pub fn current(raw: RawEvaluationValue) -> Option<EvaluationValue> {
 		let value = match raw {
 			RawEvaluationValue::Jrsonnet(raw) => raw.into_inner(),
 			RawEvaluationValue::Absent => rtk_jsonnet_jrsonnet::Value::default(),
-			RawEvaluationValue::Reference(_) => return None,
+			RawEvaluationValue::Eager(_) => return None,
 		};
 		let context = rtk_jsonnet_jrsonnet::Evaluator::current()?;
 		Some(EvaluationValue::Jrsonnet {
@@ -649,20 +839,15 @@ impl EvaluationValue {
 					value: rtk_jsonnet_jrsonnet::Value::default(),
 				})
 			}
-			(EvaluationValue::Reference { context, .. }, RawEvaluationValue::Reference(raw)) => {
-				Ok(EvaluationValue::Reference {
-					context: context.clone(),
-					value: raw.into_inner(),
-				})
+			(EvaluationValue::Eager(value), RawEvaluationValue::Eager(raw))
+				if raw.implementation == value.implementation =>
+			{
+				Ok(EvaluationValue::Eager(raw))
 			}
-			(EvaluationValue::Reference { context, .. }, RawEvaluationValue::Absent) => {
-				Ok(EvaluationValue::Reference {
-					context: context.clone(),
-					value: ReferenceValue::default(),
-				})
+			(EvaluationValue::Eager(value), RawEvaluationValue::Absent) => {
+				Ok(EvaluationValue::Eager(value.sibling(Json::Null)))
 			}
-			(EvaluationValue::Jrsonnet { .. }, RawEvaluationValue::Reference(_))
-			| (EvaluationValue::Reference { .. }, RawEvaluationValue::Jrsonnet(_)) => {
+			(EvaluationValue::Jrsonnet { .. } | EvaluationValue::Eager(_), _) => {
 				Err(Error::ForeignRawValue)
 			}
 		}
@@ -678,9 +863,7 @@ impl EvaluationValue {
 			EvaluationValue::Jrsonnet { evaluation, value } => evaluation
 				.with_context(|_| value.manifest_into(buffer))
 				.map_err(Error::from),
-			EvaluationValue::Reference { value, .. } => value
-				.manifest_into(buffer)
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			EvaluationValue::Eager(value) => value.manifest_into(buffer),
 		}
 	}
 
@@ -700,10 +883,10 @@ impl EvaluationValue {
 					array,
 				})
 			}
-			EvaluationValue::Reference { context, value } => {
-				value.as_array().map(|array| EvaluationArray::Reference {
-					context: context.clone(),
-					array,
+			EvaluationValue::Eager(value) => {
+				value.json.as_array().map(|array| EvaluationArray::Eager {
+					implementation: value.implementation,
+					array: array.clone(),
 				})
 			}
 		}
@@ -718,11 +901,14 @@ impl EvaluationValue {
 					object,
 				})
 			}
-			EvaluationValue::Reference { context, value } => {
-				value.as_object().map(|object| EvaluationObject::Reference {
-					context: context.clone(),
-					object,
-				})
+			EvaluationValue::Eager(value) => {
+				value
+					.json
+					.as_object()
+					.map(|object| EvaluationObject::Eager {
+						implementation: value.implementation,
+						object: object.clone(),
+					})
 			}
 		}
 	}
@@ -736,9 +922,10 @@ impl EvaluationValue {
 	pub fn as_str(&self) -> Option<EvaluationStr> {
 		match self {
 			EvaluationValue::Jrsonnet { value, .. } => value.as_str().map(EvaluationStr::Jrsonnet),
-			EvaluationValue::Reference { value, .. } => {
-				value.as_str().map(EvaluationStr::Reference)
-			}
+			EvaluationValue::Eager(value) => value
+				.json
+				.as_str()
+				.map(|string| EvaluationStr::Eager(string.to_owned())),
 		}
 	}
 
@@ -746,7 +933,7 @@ impl EvaluationValue {
 	pub fn as_number(&self) -> Option<f64> {
 		match self {
 			EvaluationValue::Jrsonnet { value, .. } => value.as_number(),
-			EvaluationValue::Reference { value, .. } => value.as_number(),
+			EvaluationValue::Eager(value) => value.json.as_f64(),
 		}
 	}
 
@@ -754,7 +941,7 @@ impl EvaluationValue {
 	pub fn as_bool(&self) -> Option<bool> {
 		match self {
 			EvaluationValue::Jrsonnet { value, .. } => value.as_bool(),
-			EvaluationValue::Reference { value, .. } => value.as_bool(),
+			EvaluationValue::Eager(value) => value.json.as_bool(),
 		}
 	}
 
@@ -762,7 +949,7 @@ impl EvaluationValue {
 	pub fn is_null(&self) -> bool {
 		match self {
 			EvaluationValue::Jrsonnet { value, .. } => value.is_null(),
-			EvaluationValue::Reference { value, .. } => value.is_null(),
+			EvaluationValue::Eager(value) => value.json.is_null(),
 		}
 	}
 
@@ -772,10 +959,14 @@ impl EvaluationValue {
 				Ok(array) => Ok(EvaluationArray::Jrsonnet { evaluation, array }),
 				Err(value) => Err(EvaluationValue::Jrsonnet { evaluation, value }),
 			},
-			EvaluationValue::Reference { context, value } => match value.into_array() {
-				Ok(array) => Ok(EvaluationArray::Reference { context, array }),
-				Err(value) => Err(EvaluationValue::Reference { context, value }),
-			},
+			EvaluationValue::Eager(EagerValue {
+				implementation,
+				json: Json::Array(array),
+			}) => Ok(EvaluationArray::Eager {
+				implementation,
+				array,
+			}),
+			eager @ EvaluationValue::Eager(_) => Err(eager),
 		}
 	}
 
@@ -785,10 +976,14 @@ impl EvaluationValue {
 				Ok(object) => Ok(EvaluationObject::Jrsonnet { evaluation, object }),
 				Err(value) => Err(EvaluationValue::Jrsonnet { evaluation, value }),
 			},
-			EvaluationValue::Reference { context, value } => match value.into_object() {
-				Ok(object) => Ok(EvaluationObject::Reference { context, object }),
-				Err(value) => Err(EvaluationValue::Reference { context, value }),
-			},
+			EvaluationValue::Eager(EagerValue {
+				implementation,
+				json: Json::Object(object),
+			}) => Ok(EvaluationObject::Eager {
+				implementation,
+				object,
+			}),
+			eager @ EvaluationValue::Eager(_) => Err(eager),
 		}
 	}
 
@@ -796,14 +991,13 @@ impl EvaluationValue {
 	where
 		T: serde::Deserialize<'de>,
 	{
+		use rtk_jsonnet_core::Context as _;
+
 		match self {
 			EvaluationValue::Jrsonnet { evaluation, value } => evaluation
 				.with_context(|context| T::deserialize(context.create_deserializer(value)))
 				.map_err(Error::from),
-			EvaluationValue::Reference { value, .. } => {
-				T::deserialize(rtk_jsonnet_reference::ValueDeserializer(value))
-					.map_err(|error| rtk_jsonnet_reference::Error::from(error).into())
-			}
+			EvaluationValue::Eager(value) => value.deserialize(),
 		}
 	}
 }
@@ -815,7 +1009,7 @@ impl EvaluationValue {
 #[derive(Clone, Debug)]
 pub enum EvaluationStr {
 	Jrsonnet(rtk_jsonnet_jrsonnet::Str),
-	Reference(String),
+	Eager(String),
 }
 
 impl std::ops::Deref for EvaluationStr {
@@ -824,7 +1018,7 @@ impl std::ops::Deref for EvaluationStr {
 	fn deref(&self) -> &str {
 		match self {
 			EvaluationStr::Jrsonnet(string) => string,
-			EvaluationStr::Reference(string) => string,
+			EvaluationStr::Eager(string) => string,
 		}
 	}
 }
@@ -853,9 +1047,9 @@ pub enum EvaluationArray {
 		evaluation: StdRc<JrsonnetEvaluation>,
 		array: rtk_jsonnet_jrsonnet::Array,
 	},
-	Reference {
-		context: ReferenceContext,
-		array: rtk_jsonnet_reference::Array,
+	Eager {
+		implementation: EagerImplementation,
+		array: Vec<Json>,
 	},
 }
 
@@ -866,9 +1060,12 @@ impl EvaluationArray {
 				evaluation,
 				values: array.into_values(),
 			},
-			EvaluationArray::Reference { context, array } => EvaluationArrayValues::Reference {
-				context,
-				values: Box::new(array.0.into_iter().map(ReferenceValue)),
+			EvaluationArray::Eager {
+				implementation,
+				array,
+			} => EvaluationArrayValues::Eager {
+				implementation,
+				values: array.into_iter(),
 			},
 		}
 	}
@@ -879,9 +1076,9 @@ pub enum EvaluationArrayValues {
 		evaluation: StdRc<JrsonnetEvaluation>,
 		values: rtk_jsonnet_jrsonnet::ArrayValues,
 	},
-	Reference {
-		context: ReferenceContext,
-		values: Box<dyn Iterator<Item = ReferenceValue>>,
+	Eager {
+		implementation: EagerImplementation,
+		values: std::vec::IntoIter<Json>,
 	},
 }
 
@@ -902,11 +1099,14 @@ impl Iterator for EvaluationArrayValues {
 					})
 				})
 			}
-			EvaluationArrayValues::Reference { context, values } => values.next().map(|value| {
-				Ok(EvaluationValue::Reference {
-					context: context.clone(),
-					value,
-				})
+			EvaluationArrayValues::Eager {
+				implementation,
+				values,
+			} => values.next().map(|json| {
+				Ok(EvaluationValue::Eager(EagerValue {
+					implementation: *implementation,
+					json,
+				}))
 			}),
 		}
 	}
@@ -918,9 +1118,11 @@ pub enum EvaluationObject {
 		evaluation: StdRc<JrsonnetEvaluation>,
 		object: rtk_jsonnet_jrsonnet::Object,
 	},
-	Reference {
-		context: ReferenceContext,
-		object: rtk_jsonnet_reference::Object,
+	/// Holds only what was manifested, so asking for hidden fields finds
+	/// nothing more.
+	Eager {
+		implementation: EagerImplementation,
+		object: serde_json::Map<String, Json>,
 	},
 }
 
@@ -933,12 +1135,9 @@ impl EvaluationObject {
 				.into_iter()
 				.map(EvaluationStr::Jrsonnet)
 				.collect(),
-			EvaluationObject::Reference { object, .. } => object
-				.0
-				.keys()
-				.cloned()
-				.map(EvaluationStr::Reference)
-				.collect(),
+			EvaluationObject::Eager { object, .. } => {
+				object.keys().cloned().map(EvaluationStr::Eager).collect()
+			}
 		}
 	}
 
@@ -948,7 +1147,8 @@ impl EvaluationObject {
 			EvaluationObject::Jrsonnet { evaluation, object } => evaluation
 				.with_context(|_| object.run_assertions())
 				.map_err(Error::from),
-			EvaluationObject::Reference { .. } => Ok(()),
+			// Manifesting ran them already.
+			EvaluationObject::Eager { .. } => Ok(()),
 		}
 	}
 
@@ -962,9 +1162,7 @@ impl EvaluationObject {
 			EvaluationObject::Jrsonnet { evaluation, object } => evaluation
 				.with_context(|_| object.has(key, hidden))
 				.map_err(Error::from),
-			EvaluationObject::Reference { object, .. } => object
-				.has(key, hidden)
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			EvaluationObject::Eager { object, .. } => Ok(object.contains_key(key)),
 		}
 	}
 
@@ -985,15 +1183,15 @@ impl EvaluationObject {
 					})
 				})
 				.map_err(Error::from),
-			EvaluationObject::Reference { context, object } => object
-				.get(key, hidden)
-				.map(|value| {
-					value.map(|value| EvaluationValue::Reference {
-						context: context.clone(),
-						value,
-					})
+			EvaluationObject::Eager {
+				implementation,
+				object,
+			} => Ok(object.get(key).map(|json| {
+				EvaluationValue::Eager(EagerValue {
+					implementation: *implementation,
+					json: json.clone(),
 				})
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			})),
 		}
 	}
 
@@ -1009,13 +1207,9 @@ impl EvaluationObject {
 					value,
 				})
 				.map_err(Error::from),
-			EvaluationObject::Reference { context, object } => object
-				.get_or_bail(key, hidden)
-				.map(|value| EvaluationValue::Reference {
-					context: context.clone(),
-					value,
-				})
-				.map_err(|error| rtk_jsonnet_reference::Error::from(error).into()),
+			EvaluationObject::Eager { implementation, .. } => self
+				.get(key, hidden)?
+				.ok_or_else(|| implementation.error(format_args!("no such field: {key}"))),
 		}
 	}
 
@@ -1025,9 +1219,12 @@ impl EvaluationObject {
 				evaluation,
 				values: object.into_values(),
 			},
-			EvaluationObject::Reference { context, object } => EvaluationObjectValues::Reference {
-				context,
-				values: Box::new(object.0.into_values().map(ReferenceValue)),
+			EvaluationObject::Eager {
+				implementation,
+				object,
+			} => EvaluationObjectValues::Eager {
+				implementation,
+				values: object.into_values(),
 			},
 		}
 	}
@@ -1040,14 +1237,12 @@ impl EvaluationObject {
 				evaluation,
 				fields: object.into_fields(),
 			},
-			EvaluationObject::Reference { context, object } => EvaluationObjectFields::Reference {
-				context,
-				fields: Box::new(
-					object
-						.0
-						.into_iter()
-						.map(|(key, value)| (key.into_boxed_str(), ReferenceValue(value))),
-				),
+			EvaluationObject::Eager {
+				implementation,
+				object,
+			} => EvaluationObjectFields::Eager {
+				implementation,
+				fields: object.into_iter(),
 			},
 		}
 	}
@@ -1058,9 +1253,9 @@ pub enum EvaluationObjectFields {
 		evaluation: StdRc<JrsonnetEvaluation>,
 		fields: rtk_jsonnet_jrsonnet::ObjectFields,
 	},
-	Reference {
-		context: ReferenceContext,
-		fields: Box<dyn Iterator<Item = (Box<str>, ReferenceValue)>>,
+	Eager {
+		implementation: EagerImplementation,
+		fields: serde_json::map::IntoIter,
 	},
 }
 
@@ -1081,17 +1276,18 @@ impl Iterator for EvaluationObjectFields {
 					Some((field, value))
 				})
 			}
-			EvaluationObjectFields::Reference { context, fields } => {
-				fields.next().map(|(field, value)| {
-					(
-						field,
-						Ok(EvaluationValue::Reference {
-							context: context.clone(),
-							value,
-						}),
-					)
-				})
-			}
+			EvaluationObjectFields::Eager {
+				implementation,
+				fields,
+			} => fields.next().map(|(field, json)| {
+				(
+					field.into_boxed_str(),
+					Ok(EvaluationValue::Eager(EagerValue {
+						implementation: *implementation,
+						json,
+					})),
+				)
+			}),
 		}
 	}
 }
@@ -1101,9 +1297,9 @@ pub enum EvaluationObjectValues {
 		evaluation: StdRc<JrsonnetEvaluation>,
 		values: rtk_jsonnet_jrsonnet::ObjectValues,
 	},
-	Reference {
-		context: ReferenceContext,
-		values: Box<dyn Iterator<Item = ReferenceValue>>,
+	Eager {
+		implementation: EagerImplementation,
+		values: serde_json::map::IntoValues,
 	},
 }
 
@@ -1124,11 +1320,14 @@ impl Iterator for EvaluationObjectValues {
 					})
 				})
 			}
-			EvaluationObjectValues::Reference { context, values } => values.next().map(|value| {
-				Ok(EvaluationValue::Reference {
-					context: context.clone(),
-					value,
-				})
+			EvaluationObjectValues::Eager {
+				implementation,
+				values,
+			} => values.next().map(|json| {
+				Ok(EvaluationValue::Eager(EagerValue {
+					implementation: *implementation,
+					json,
+				}))
 			}),
 		}
 	}
@@ -1139,10 +1338,7 @@ struct Implementations {
 	engine: Weak<EngineInternals>,
 	jrsonnet: Option<JrsonnetImplementation>,
 	reference: Option<ReferenceImplementation>,
-	/// Implementations rtk does not have, already warned about and standing in
-	/// for jrsonnet. Remembering them is what keeps an export from warning
-	/// again, and taking the write lock again, for every evaluator it creates.
-	fallbacks: Vec<JsonnetImplementation>,
+	go: Option<GoImplementation>,
 }
 
 impl Implementations {
@@ -1160,10 +1356,12 @@ impl Implementations {
 			JsonnetImplementation::Reference => self.reference.as_ref().map(|reference| {
 				ImplementationEvaluator::Reference(Implementation::create_evaluator(reference))
 			}),
-			unsupported if self.fallbacks.contains(unsupported) => {
-				self.create_evaluator(&JsonnetImplementation::Jrsonnet)
-			}
-			JsonnetImplementation::GoJsonnet | JsonnetImplementation::Binary(_) => None,
+			JsonnetImplementation::GoJsonnet => self
+				.go
+				.as_ref()
+				.map(|go| ImplementationEvaluator::Go(Implementation::create_evaluator(go))),
+			// Run as a subprocess, with no shared implementation to create from.
+			JsonnetImplementation::Binary(_) => None,
 		}
 	}
 
@@ -1178,7 +1376,10 @@ impl Implementations {
 		let ready = match &implementation {
 			JsonnetImplementation::Reference => self.reference.is_some(),
 			JsonnetImplementation::Jrsonnet => self.jrsonnet.is_some(),
-			unsupported => self.fallbacks.contains(unsupported),
+			JsonnetImplementation::GoJsonnet => self.go.is_some(),
+			JsonnetImplementation::Binary(_) => {
+				unreachable!("external binaries need no shared implementation")
+			}
 		};
 		if ready {
 			return Ok(());
@@ -1198,21 +1399,16 @@ impl Implementations {
 				self.jrsonnet = Some(JrsonnetImplementation::new(flags)?);
 				Ok(())
 			}
+			// Never falls back: a build without go-jsonnet says so, and how to
+			// get it, rather than evaluate with something else.
 			JsonnetImplementation::GoJsonnet => {
-				tracing::warn!("the `go-jsonnet` implementation is not implemented");
-				self.fall_back(implementation)
+				self.go = Some(GoImplementation::new()?);
+				Ok(())
 			}
 			JsonnetImplementation::Binary(_) => {
 				unreachable!("external binaries need no shared implementation")
 			}
 		}
-	}
-
-	/// Stand jrsonnet in for an implementation rtk does not have.
-	fn fall_back(&mut self, implementation: JsonnetImplementation) -> Result<(), Error> {
-		self.maybe_init_implementation(JsonnetImplementation::Jrsonnet)?;
-		self.fallbacks.push(implementation);
-		Ok(())
 	}
 }
 
@@ -1384,6 +1580,30 @@ impl Options {
 mod tests {
 	use super::*;
 	use std::fs;
+
+	#[cfg(unix)]
+	#[test]
+	fn binary_values_keep_their_provenance() {
+		let file = tempfile::NamedTempFile::new().unwrap();
+		fs::write(file.path(), "42").unwrap();
+		let engine = Engine::new(Options::default());
+		let value = engine
+			.create_evaluator_for(Some(&environment_spec(Some("binary:/bin/cat"))))
+			.evaluate_file(file.path())
+			.unwrap()
+			.into_value();
+		let EvaluationValue::Eager(eager) = &value else {
+			panic!("expected eager JSON")
+		};
+		assert_eq!(eager.implementation(), EagerImplementation::Binary);
+		let raw = value.clone().deserialize::<RawEvaluationValue>().unwrap();
+		assert!(
+			EvaluationValue::Eager(EagerValue::reference(ReferenceValue::new(Json::Null)))
+				.attach(raw.clone())
+				.is_err()
+		);
+		assert_eq!(value.attach(raw).unwrap().as_number(), Some(42.0));
+	}
 
 	#[test]
 	fn evaluates_composed_native_plugins() {
@@ -1728,7 +1948,13 @@ mod tests {
 			.create_evaluator()
 			.evaluate_snippet("1");
 		match result {
-			Ok(evaluation) => assert!(matches!(evaluation, Evaluation::Reference { .. })),
+			Ok(evaluation) => assert!(matches!(
+				evaluation,
+				Evaluation::Eager(EagerValue {
+					implementation: EagerImplementation::Reference,
+					..
+				})
+			)),
 			Err(Error::Reference(
 				rtk_jsonnet_reference::Error::Load { .. }
 				| rtk_jsonnet_reference::Error::Version { .. },
@@ -1759,7 +1985,10 @@ mod tests {
 		engine.options().apply(&mut evaluator).unwrap();
 		assert!(matches!(
 			evaluator.evaluate_snippet("1").unwrap(),
-			Evaluation::Reference { .. }
+			Evaluation::Eager(EagerValue {
+				implementation: EagerImplementation::Reference,
+				..
+			})
 		));
 	}
 
@@ -1920,40 +2149,6 @@ mod tests {
 		assert!(error.starts_with("RUNTIME ERROR: boom"), "{error}");
 	}
 
-	/// An implementation rtk does not have is warned about once and then stands
-	/// in for jrsonnet, rather than taking the write lock and warning again for
-	/// every evaluator an export creates.
-	#[test]
-	fn an_unsupported_implementation_falls_back_once() {
-		let mut options = Options::default();
-		options.rc.spec.jsonnet_implementation = Some(
-			rtk_spec::canonical::JsonentImplementationOrConfig::JsonnetImplementation(
-				JsonnetImplementation::GoJsonnet,
-			),
-		);
-		let engine = Engine::new(options);
-		for _ in 0..3 {
-			let mut evaluator = engine.create_evaluator();
-			engine.options().apply(&mut evaluator).unwrap();
-			assert!(matches!(
-				evaluator.evaluate_snippet("1").unwrap(),
-				Evaluation::Jrsonnet(_)
-			));
-		}
-		let implementations = engine.0.implementations.read().unwrap();
-		assert_eq!(
-			implementations.fallbacks,
-			[JsonnetImplementation::GoJsonnet]
-		);
-		assert!(
-			implementations
-				.create_evaluator(&JsonnetImplementation::GoJsonnet)
-				.is_some(),
-			"a known fallback is created under the read lock"
-		);
-		drop(implementations);
-	}
-
 	#[test]
 	fn reference_evaluates_files_and_inline_environments() {
 		let Some(engine) = reference_engine() else {
@@ -1963,7 +2158,13 @@ mod tests {
 		let file = directory.path().join("main.jsonnet");
 		fs::write(&file, r"{ answer: 42 }").unwrap();
 		let result = engine.create_evaluator().evaluate_file(&file).unwrap();
-		assert!(matches!(result, Evaluation::Reference { .. }));
+		assert!(matches!(
+			result,
+			Evaluation::Eager(EagerValue {
+				implementation: EagerImplementation::Reference,
+				..
+			})
+		));
 		assert_eq!(
 			result
 				.into_value()
@@ -2002,7 +2203,10 @@ mod tests {
 			}
 		}
 		let error = evaluator.with_native_function("custom", JrsonnetOnly);
-		assert!(matches!(error, Err(Error::JrsonnetNativeOnReference)));
+		assert!(matches!(
+			error,
+			Err(Error::JrsonnetNativeOnEager(EagerImplementation::Reference))
+		));
 	}
 
 	#[test]
@@ -2175,6 +2379,423 @@ mod tests {
 
 		// Only what it named, though. The rest still follows the environment.
 		assert_eq!(formatting["yamlDoc"], "a: b");
+	}
+
+	fn choosing(implementation: JsonnetImplementation) -> Options {
+		let mut options = Options::default();
+		options.rc.spec.jsonnet_implementation = Some(
+			rtk_spec::canonical::JsonentImplementationOrConfig::JsonnetImplementation(
+				implementation,
+			),
+		);
+		options
+	}
+
+	/// Which implementation an evaluator would pick, without initializing it.
+	fn selected(options: Options, environment: Option<&EnvironmentSpec>) -> JsonnetImplementation {
+		Engine::new(options)
+			.create_evaluator_for(environment)
+			.selected_implementation()
+			.map(JsonentImplementationOrConfig::implementation)
+			.cloned()
+			.unwrap_or_default()
+	}
+
+	#[test]
+	fn nothing_asked_for_is_jrsonnet() {
+		assert_eq!(
+			selected(Options::default(), None),
+			JsonnetImplementation::Jrsonnet
+		);
+		assert_eq!(
+			selected(Options::default(), Some(&environment_spec(None))),
+			JsonnetImplementation::Jrsonnet
+		);
+	}
+
+	/// Most specific first: the command line, then the project's `tkrc.yaml`,
+	/// then the environment's `exportJsonnetImplementation`.
+	#[test]
+	fn go_jsonnet_is_chosen_by_the_most_specific_request() {
+		use JsonnetImplementation::{GoJsonnet, Jrsonnet, Reference};
+
+		// Both of the environment's spellings select it on their own.
+		for spelling in ["go", "go-jsonnet"] {
+			assert_eq!(
+				selected(Options::default(), Some(&environment_spec(Some(spelling)))),
+				GoJsonnet,
+				"{spelling}"
+			);
+		}
+
+		// A project's choice beats the environment's, either way round.
+		let (_directory, jpath) = project(Some("spec:\n  jsonnetImplementation: go\n"));
+		let project_go = Options::default().for_project(&jpath).unwrap();
+		assert_eq!(selected(project_go.clone(), None), GoJsonnet);
+		assert_eq!(
+			selected(project_go, Some(&environment_spec(Some("c++")))),
+			GoJsonnet
+		);
+		let (_directory, jpath) = project(Some("spec:\n  jsonnetImplementation: jrsonnet\n"));
+		let project_jrsonnet = Options::default().for_project(&jpath).unwrap();
+		assert_eq!(
+			selected(project_jrsonnet, Some(&environment_spec(Some("go")))),
+			Jrsonnet
+		);
+
+		// And the command line beats the project's, either way round.
+		let (_directory, jpath) = project(Some("spec:\n  jsonnetImplementation: c++\n"));
+		let cli_go = choosing(GoJsonnet).for_project(&jpath).unwrap();
+		assert_eq!(
+			selected(cli_go, Some(&environment_spec(Some("jrsonnet")))),
+			GoJsonnet
+		);
+		let (_directory, jpath) = project(Some("spec:\n  jsonnetImplementation: go-jsonnet\n"));
+		let cli_reference = choosing(Reference).for_project(&jpath).unwrap();
+		assert_eq!(
+			selected(cli_reference, Some(&environment_spec(Some("go")))),
+			Reference
+		);
+	}
+
+	/// Asking for go-jsonnet in a build without it is an error saying how to
+	/// get it, from wherever it was asked for — never jrsonnet in disguise.
+	#[cfg(not(feature = "go-jsonnet"))]
+	#[test]
+	fn go_jsonnet_in_a_build_without_it_is_refused() {
+		let refused = |result: Result<Evaluation, Error>| match result {
+			Err(error @ Error::Go(rtk_jsonnet_go::Error::Unavailable)) => {
+				assert!(
+					error.to_string().contains("--features go-jsonnet"),
+					"{error}"
+				);
+			}
+			Err(error) => panic!("the wrong error: {error}"),
+			Ok(evaluation) => panic!("evaluated anyway: {evaluation:?}"),
+		};
+
+		let engine = Engine::new(choosing(JsonnetImplementation::GoJsonnet));
+		refused(engine.create_evaluator().evaluate_snippet("1"));
+		let mut evaluator = engine.create_evaluator();
+		assert!(matches!(
+			engine.options().apply(&mut evaluator),
+			Err(Error::Go(rtk_jsonnet_go::Error::Unavailable))
+		));
+
+		let engine = Engine::new(Options::default());
+		let environment = environment_spec(Some("go-jsonnet"));
+		refused(
+			engine
+				.create_evaluator_for(Some(&environment))
+				.evaluate_snippet("1"),
+		);
+
+		// Refusing it leaves nothing behind that would quietly stand in later.
+		let implementations = engine.0.implementations.read().unwrap();
+		assert!(implementations.go.is_none());
+		drop(implementations);
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	fn go_engine() -> Engine {
+		Engine::new(choosing(JsonnetImplementation::GoJsonnet))
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_evaluates_values_and_fails_eagerly() {
+		let evaluation = go_engine()
+			.create_evaluator()
+			.evaluate_snippet(r#"{ label: "hello", items: [false, 2], hidden:: error "hidden" }"#)
+			.unwrap();
+		assert!(matches!(
+			evaluation,
+			Evaluation::Eager(EagerValue {
+				implementation: EagerImplementation::Go,
+				..
+			})
+		));
+		let value = evaluation.into_value();
+		let object = value.as_object().unwrap();
+		assert_eq!(object.field_names(Hidden::Include).len(), 2);
+		assert!(object.get("hidden", Hidden::Include).unwrap().is_none());
+		assert_eq!(
+			object
+				.get_or_bail("label", Hidden::Skip)
+				.unwrap()
+				.as_str()
+				.as_deref(),
+			Some("hello")
+		);
+		let items: Vec<_> = object
+			.get_or_bail("items", Hidden::Skip)
+			.unwrap()
+			.into_array()
+			.unwrap()
+			.into_values()
+			.map(|value| value.unwrap().manifest().unwrap())
+			.collect();
+		assert_eq!(items, ["false", "2"]);
+		assert!(
+			object
+				.get_or_bail("absent", Hidden::Skip)
+				.unwrap_err()
+				.to_string()
+				.contains("no such field: absent")
+		);
+
+		let error = go_engine()
+			.create_evaluator()
+			.evaluate_snippet(r#"{ ok: 1, bad: error "eager" }"#)
+			.unwrap_err()
+			.to_string();
+		assert!(error.starts_with("RUNTIME ERROR: eager\n"), "{error}");
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_evaluates_files_with_the_engines_bindings() {
+		let directory = tempfile::tempdir().unwrap();
+		let file = directory.path().join("main.jsonnet");
+		fs::write(
+			&file,
+			"function(who) { hello: who, from: std.extVar('from') }",
+		)
+		.unwrap();
+
+		let mut options = choosing(JsonnetImplementation::GoJsonnet);
+		options.ext_variables.insert("from".into(), "rtk".into());
+		options
+			.top_level_arguments
+			.insert("who".into(), "world".into());
+		let engine = Engine::new(options);
+		let mut evaluator = engine.create_evaluator();
+		engine.options().apply(&mut evaluator).unwrap();
+		assert_eq!(
+			serde_json::to_value(evaluator.evaluate_file(&file).unwrap()).unwrap(),
+			serde_json::json!({ "from": "rtk", "hello": "world" })
+		);
+	}
+
+	/// Tanka's native functions reach go-jsonnet through the same plugins
+	/// every other implementation gets, compound arguments included.
+	/// `rtkMemoize` does not: tk has no such function.
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_has_tankas_native_functions_but_not_rtk_memoize() {
+		let natives = r#"{
+			sha256: std.native("sha256")("foo"),
+			parsed: std.native("parseYaml")("a: [1, 2]\n---\nb: c\n"),
+			json: std.native("parseJson")('{"x": [true, null, 1.5]}'),
+			yaml: std.native("manifestYamlFromJson")('{"k": [1, {"n": null}]}'),
+			jsonOut: std.native("manifestJsonFromJson")('{"k": 1}', 2),
+			matches: std.native("regexMatch")("^a+$", "aaa"),
+			substituted: std.native("regexSubst")("a(b)", "xabx", "${1}"),
+			escaped: std.native("escapeStringRegex")("a.b*"),
+			hasKustomize: std.native("kustomizeBuild") != null,
+			hasHelm: std.native("helmTemplate") != null,
+		}"#;
+		let go = evaluate_as(&go_engine(), None, natives);
+		assert_eq!(
+			go["sha256"],
+			"2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+		);
+		assert_eq!(go["yaml"], "k:\n    - 1\n    - n: null\n");
+		assert_eq!(go["hasHelm"], true);
+		// The same plugins answer under jrsonnet, whose answers the golden
+		// fixtures hold to tk's.
+		assert_eq!(
+			go,
+			evaluate_as(&Engine::new(Options::default()), None, natives)
+		);
+		assert_eq!(
+			evaluate_as(&go_engine(), None, r#"std.native("rtkMemoize") == null"#),
+			serde_json::json!(true)
+		);
+
+		let mut evaluator = go_engine().create_evaluator();
+		struct JrsonnetOnly;
+		impl Function<JrsonnetEvaluator> for JrsonnetOnly {
+			fn argv(&self) -> (usize, Option<usize>) {
+				(0, None)
+			}
+			fn call(
+				&self,
+				_: &JrsonnetEvaluator,
+				_: <JrsonnetEvaluator as rtk_jsonnet_core::Evaluator>::Arguments,
+			) -> Result<rtk_jsonnet_jrsonnet::Value, JrsonnetEvaluatorError> {
+				unreachable!()
+			}
+		}
+		assert!(matches!(
+			evaluator.with_native_function("custom", JrsonnetOnly),
+			Err(Error::JrsonnetNativeOnEager(EagerImplementation::Go))
+		));
+		assert!(matches!(
+			go_engine().create_evaluator().jrsonnet_context(),
+			Err(Error::JrsonnetContextOnEager(EagerImplementation::Go))
+		));
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_honours_disable_native_functions() {
+		let (_directory, jpath) = project(Some(
+			"spec:\n  jsonnetImplementation: go\n  disableNativeFunctions: true\n",
+		));
+		let engine = Engine::new(Options::default().for_project(&jpath).unwrap());
+		assert_eq!(
+			evaluate_as(&engine, None, r#"std.native("sha256") == null"#),
+			serde_json::json!(true)
+		);
+	}
+
+	/// An implementation chosen on the command line or in `tkrc.yaml` beats
+	/// the one an environment asks for. When that environment asked for
+	/// jrsonnet, or a jrsonnet binary, it still loses Tanka's native functions,
+	/// exactly as it would have had it got its wish: it may be written to
+	/// notice their absence. What it does not get is jrsonnet's formatting,
+	/// which only jrsonnet can give it. Any other binary asked for is simply
+	/// overridden.
+	fn assert_an_explicit_choice_beats_the_environments(
+		engine: &Engine,
+		own_floats: &str,
+		has_memoize: bool,
+	) {
+		for asking_for_jrsonnet in ["jrsonnet", "binary:/usr/local/bin/jrsonnet"] {
+			assert_eq!(
+				formatting_of(engine, Some(&environment_spec(Some(asking_for_jrsonnet)))),
+				serde_json::json!({
+					"floats": own_floats,
+					"memoizeMissing": true,
+					"nativeFunctionsMissing": true,
+					"yamlDoc": "a: \"b\"",
+					"yamlStream": "---\n\n...\n",
+				}),
+				"{asking_for_jrsonnet}"
+			);
+		}
+		assert_eq!(
+			formatting_of(
+				engine,
+				Some(&environment_spec(Some("binary:/usr/local/bin/jsonnet")))
+			),
+			serde_json::json!({
+				"floats": own_floats,
+				"memoizeMissing": !has_memoize,
+				"nativeFunctionsMissing": false,
+				"yamlDoc": "a: \"b\"",
+				"yamlStream": "---\n\n...\n",
+			})
+		);
+	}
+
+	#[test]
+	fn the_reference_interpreter_chosen_explicitly_beats_the_environments_choice() {
+		let Some(engine) = reference_engine() else {
+			return;
+		};
+		assert_an_explicit_choice_beats_the_environments(&engine, "0.59999999999999998", true);
+	}
+
+	/// The same rule as for the reference interpreter, in the same position.
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_chosen_explicitly_beats_the_environments_choice() {
+		assert_an_explicit_choice_beats_the_environments(
+			&go_engine(),
+			"0.59999999999999998",
+			false,
+		);
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_transfers_raw_environment_data_and_refuses_anyone_elses() {
+		use rtk_spec::canonical::Environment;
+
+		let snippet = r#"{
+			apiVersion: "tanka.dev/v1alpha1", kind: "Environment",
+			metadata: { name: "demo" }, spec: { namespace: "demo" },
+			data: { resources: [{ kind: "ConfigMap", apiVersion: "v1" }] },
+		}"#;
+		let go = go_engine()
+			.create_evaluator()
+			.evaluate_snippet(snippet)
+			.unwrap()
+			.into_value();
+		let environment: Environment<'_, RawEvaluationValue> = go.clone().deserialize().unwrap();
+		assert_eq!(environment.metadata.name.as_deref(), Some("demo"));
+		let data = go.attach(environment.data).unwrap();
+		assert_eq!(
+			data.as_object()
+				.unwrap()
+				.get_or_bail("resources", Hidden::Skip)
+				.unwrap()
+				.as_array()
+				.unwrap()
+				.into_values()
+				.count(),
+			1
+		);
+		assert!(go.attach(RawEvaluationValue::default()).unwrap().is_null());
+
+		let jrsonnet = Engine::new(Options::default())
+			.create_evaluator()
+			.evaluate_snippet(snippet)
+			.unwrap()
+			.into_value();
+		let from_jrsonnet: Environment<'_, RawEvaluationValue> =
+			jrsonnet.clone().deserialize().unwrap();
+		let from_go: Environment<'_, RawEvaluationValue> = go.clone().deserialize().unwrap();
+		assert!(matches!(
+			go.attach(from_jrsonnet.data),
+			Err(Error::ForeignRawValue)
+		));
+		assert!(matches!(
+			jrsonnet.attach(from_go.data),
+			Err(Error::ForeignRawValue)
+		));
+
+		// Nor does a reference value attach to a go-jsonnet evaluation, though
+		// both are plain JSON.
+		if let Some(reference) = reference_engine() {
+			let reference = reference
+				.create_evaluator()
+				.evaluate_snippet(snippet)
+				.unwrap()
+				.into_value();
+			let from_reference: Environment<'_, RawEvaluationValue> =
+				reference.clone().deserialize().unwrap();
+			let from_go: Environment<'_, RawEvaluationValue> = go.clone().deserialize().unwrap();
+			assert!(matches!(
+				go.attach(from_reference.data),
+				Err(Error::ForeignRawValue)
+			));
+			assert!(matches!(
+				reference.attach(from_go.data),
+				Err(Error::ForeignRawValue)
+			));
+		}
+	}
+
+	#[cfg(feature = "go-jsonnet")]
+	#[test]
+	fn go_jsonnet_honours_the_max_stack() {
+		let recurses = |max_stack: Option<usize>| {
+			let engine = Engine::new(Options {
+				max_stack,
+				..choosing(JsonnetImplementation::GoJsonnet)
+			});
+			let mut evaluator = engine.create_evaluator();
+			engine.options().apply(&mut evaluator).unwrap();
+			evaluator
+				.evaluate_snippet("local f(n) = if n == 0 then 0 else f(n - 1) + 1; f(300)")
+				.is_ok()
+		};
+		assert!(recurses(None), "go-jsonnet's default is tk's");
+		assert!(!recurses(Some(200)));
+		assert!(recurses(Some(500)));
 	}
 
 	#[test]
