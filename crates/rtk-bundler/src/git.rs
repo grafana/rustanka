@@ -3,6 +3,7 @@
 
 use std::{
 	fs,
+	io::Read,
 	path::{Path, PathBuf},
 	process::{Command, Stdio},
 };
@@ -130,11 +131,18 @@ impl GitSource {
 			eprintln!("GET {url} {}", response.status().as_u16());
 		}
 		let response = response.error_for_status()?;
+		self.extract_archive(GzDecoder::new(response), workdir)
+	}
+
+	fn extract_archive(&self, reader: impl Read, workdir: &Path) -> Result<PathBuf> {
 		let dest = tempfile::tempdir_in(workdir)?;
-		let mut tar = tar::Archive::new(GzDecoder::new(response));
+		let mut tar = tar::Archive::new(reader);
 		let mut root = None;
 		for entry in tar.entries()? {
 			let mut entry = entry?;
+			if entry.header().entry_type().is_pax_global_extensions() {
+				continue;
+			}
 			let path = entry.path()?;
 			let mut components = path.components();
 			let Some(std::path::Component::Normal(prefix)) = components.next() else {
@@ -156,5 +164,37 @@ impl GitSource {
 		let path = workdir.join("archive");
 		fs::rename(package, &path)?;
 		Ok(path)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn extracts_root_package_after_pax_global_header() -> Result<()> {
+		let mut archive = tar::Builder::new(Vec::new());
+		let mut header = tar::Header::new_ustar();
+		let pax = b"15 comment=git\n";
+		header.set_entry_type(tar::EntryType::XGlobalHeader);
+		header.set_size(pax.len() as u64);
+		archive.append_data(&mut header, "pax_global_header", &pax[..])?;
+
+		let mut header = tar::Header::new_ustar();
+		header.set_entry_type(tar::EntryType::Regular);
+		header.set_mode(0o644);
+		let contents = b"{}\n";
+		header.set_size(contents.len() as u64);
+		archive.append_data(&mut header, "repo-revision/main.libsonnet", &contents[..])?;
+
+		let tarball = archive.into_inner()?;
+		let workdir = tempfile::tempdir()?;
+		let source = GitSource {
+			remote: "https://github.com/example/repo.git".to_owned(),
+			subdir: String::new(),
+		};
+		let package = source.extract_archive(tarball.as_slice(), workdir.path())?;
+		assert_eq!(fs::read(package.join("main.libsonnet"))?, contents);
+		Ok(())
 	}
 }
