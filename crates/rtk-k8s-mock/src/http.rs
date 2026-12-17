@@ -391,7 +391,7 @@ async fn mount_discovery(
 	});
 
 	// Mount aggregated discovery endpoints (higher priority, matched first)
-	// These match when Accept header contains "apidiscovery"
+	// Only serve v2 aggregated discovery to clients that accept it.
 	// The Content-Type must indicate aggregated discovery format for kubectl to parse it correctly
 	const AGGREGATED_DISCOVERY_CONTENT_TYPE: &str =
 		"application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList";
@@ -643,10 +643,16 @@ fn media_range_requests_aggregated_discovery(item: &QualityItem<Mime>) -> bool {
 		return false;
 	}
 
-	item.item.params().any(|(name, value)| {
-		name.as_str().eq_ignore_ascii_case("as")
-			&& value.as_str().eq_ignore_ascii_case("APIGroupDiscoveryList")
-	})
+	let media = &item.item;
+	media.type_() == typed_headers::mime::APPLICATION
+		&& media.subtype() == typed_headers::mime::JSON
+		&& media
+			.get_param("g")
+			.is_some_and(|value| value == "apidiscovery.k8s.io")
+		&& media.get_param("v").is_some_and(|value| value == "v2")
+		&& media
+			.get_param("as")
+			.is_some_and(|value| value.as_str().eq_ignore_ascii_case("APIGroupDiscoveryList"))
 }
 
 /// Built-in API groups that accept `application/strategic-merge-patch+json`.
@@ -1241,6 +1247,15 @@ mod tests {
 			"application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
 		));
 		assert!(accepts_aggregated_discovery(&req));
+	}
+
+	#[test]
+	fn falls_back_to_legacy_json_for_v2beta1_clients() {
+		let req = request_with_accept(Some(
+			"application/json;g=apidiscovery.k8s.io;v=v2beta1;as=APIGroupDiscoveryList,application/json",
+		));
+		assert!(!accepts_aggregated_discovery(&req));
+		assert!(accepts_legacy_json(&req));
 	}
 
 	#[test]

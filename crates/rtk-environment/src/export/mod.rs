@@ -758,7 +758,16 @@ impl Engine {
 		targets: &[String],
 	) -> Result<Vec<serde_json::Value>, Error> {
 		let targets = process::Targets::compile(targets)?;
-		let manifests = environment.processed_manifests(&targets)?;
+		self.manifests_with_targets(environment, &targets)
+	}
+
+	/// Process manifests using a filter shared with cluster-side orphan detection.
+	pub fn manifests_with_targets(
+		&self,
+		environment: &LoadedEnvironment,
+		targets: &process::Targets,
+	) -> Result<Vec<serde_json::Value>, Error> {
+		let manifests = environment.processed_manifests(targets)?;
 
 		// tk's `Load` refuses these once the manifests are processed: an
 		// Environment is not a Kubernetes resource and cannot be applied, so
