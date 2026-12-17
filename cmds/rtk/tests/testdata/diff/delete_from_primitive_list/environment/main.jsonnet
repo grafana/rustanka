@@ -1,11 +1,11 @@
-// Test: $deleteFromPrimitiveList directive for primitive arrays
+// Test: replacement of a primitive list without a merge strategy
 //
 // Scenario:
 // - Original (last-applied): Pod with args ["--verbose", "--old-flag"]
 // - Modified (this manifest): Pod with only ["--verbose"]
 // - Current (cluster): Pod with ["--verbose", "--old-flag"]
 //
-// Expected: diff should show --old-flag being removed via $deleteFromPrimitiveList
+// Expected: diff should show --old-flag being removed. Kubernetes replaces args as a whole.
 {
   apiVersion: 'tanka.dev/v1alpha1',
   kind: 'Environment',

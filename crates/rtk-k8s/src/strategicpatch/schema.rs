@@ -1,441 +1,341 @@
-//! Schema lookup for strategic merge patch operations.
-//!
-//! This module provides traits and implementations for looking up merge key
-//! information for Kubernetes resource fields.
+//! Schema-driven merge metadata for Kubernetes patches.
 
-use super::{
-	builtin_schemas::{self, MergeType},
-	types::PatchStrategy,
-};
+use std::collections::{HashMap, HashSet};
 
-/// Merge keys that can be either static strings or dynamically allocated.
-///
-/// This avoids allocation for builtin schemas (which use `&'static [&'static str]`)
-/// while supporting OpenAPI-fetched data (which uses `&[String]`).
+use serde::{Deserialize, Serialize};
+
+use super::types::PatchStrategy;
+
+mod bundled;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeType {
+	#[default]
+	StrategicMergePatch,
+	ServerSideApply,
+}
+
+/// Keys that identify a list item in the selected patch format.
 #[derive(Debug, Clone)]
 pub enum MergeKeys<'a> {
-	/// Static merge keys from builtin schemas.
-	Static(&'static [&'static str]),
-	/// Borrowed merge keys from OpenAPI cache.
+	Single(&'a str),
 	Borrowed(&'a [String]),
 }
 
-impl<'a> MergeKeys<'a> {
-	/// Get the number of merge keys.
+impl MergeKeys<'_> {
 	pub fn len(&self) -> usize {
 		match self {
-			MergeKeys::Static(keys) => keys.len(),
-			MergeKeys::Borrowed(keys) => keys.len(),
+			Self::Single(_) => 1,
+			Self::Borrowed(keys) => keys.len(),
 		}
 	}
 
-	/// Check if empty.
 	pub fn is_empty(&self) -> bool {
 		self.len() == 0
 	}
 }
 
-/// Iterator over merge key names.
-pub enum MergeKeysIter<'a> {
-	/// Iterator over static string slices.
-	Static(std::slice::Iter<'static, &'static str>),
-	/// Iterator over borrowed Strings.
-	Borrowed(std::slice::Iter<'a, String>),
+pub struct MergeKeysIter<'a> {
+	single: Option<&'a str>,
+	keys: std::slice::Iter<'a, String>,
 }
 
 impl<'a> Iterator for MergeKeysIter<'a> {
 	type Item = &'a str;
 
 	fn next(&mut self) -> Option<Self::Item> {
-		match self {
-			MergeKeysIter::Static(iter) => iter.next().copied(),
-			MergeKeysIter::Borrowed(iter) => iter.next().map(|s| s.as_str()),
-		}
+		self.single
+			.take()
+			.or_else(|| self.keys.next().map(String::as_str))
 	}
 
 	fn size_hint(&self) -> (usize, Option<usize>) {
-		match self {
-			MergeKeysIter::Static(iter) => iter.size_hint(),
-			MergeKeysIter::Borrowed(iter) => iter.size_hint(),
-		}
+		let size = usize::from(self.single.is_some()) + self.keys.len();
+		(size, Some(size))
 	}
 }
 
-impl<'a> ExactSizeIterator for MergeKeysIter<'a> {}
+impl ExactSizeIterator for MergeKeysIter<'_> {}
 
 impl<'a> IntoIterator for &'a MergeKeys<'a> {
 	type Item = &'a str;
 	type IntoIter = MergeKeysIter<'a>;
 
 	fn into_iter(self) -> Self::IntoIter {
-		match self {
-			MergeKeys::Static(keys) => MergeKeysIter::Static(keys.iter()),
-			MergeKeys::Borrowed(keys) => MergeKeysIter::Borrowed(keys.iter()),
+		let (single, keys) = match self {
+			MergeKeys::Single(key) => (Some(*key), &[][..]),
+			MergeKeys::Borrowed(keys) => (None, *keys),
+		};
+		MergeKeysIter {
+			single,
+			keys: keys.iter(),
 		}
 	}
 }
 
-/// Trait for looking up strategic merge patch schema information.
 pub trait SchemaLookup {
-	/// Get the merge keys for an array field at the given path.
-	///
-	/// # Arguments
-	/// * `path` - Dot-separated JSON path (e.g., "spec.template.spec.containers")
-	///
-	/// # Returns
-	/// The merge key names (e.g., `["name"]` for containers, `["port", "protocol"]` for Service ports)
-	/// if this field uses strategic merge by key, or `None` if the field should be treated atomically.
 	fn get_merge_keys(&self, path: &str) -> Option<MergeKeys<'_>>;
 
-	/// Get the patch strategies for a field at the given path.
-	///
-	/// # Arguments
-	/// * `path` - Dot-separated JSON path
-	///
-	/// # Returns
-	/// The patch strategies for this field, or an empty slice if not specified.
-	fn get_patch_strategies(&self, path: &str) -> &[PatchStrategy] {
-		let _ = path;
-		&[]
+	fn has_strategy(&self, _path: &str, _strategy: PatchStrategy) -> bool {
+		false
 	}
 
-	/// Check if a field uses the retainKeys strategy.
 	fn has_retain_keys(&self, path: &str) -> bool {
-		self.get_patch_strategies(path)
-			.contains(&PatchStrategy::RetainKeys)
+		self.has_strategy(path, PatchStrategy::RetainKeys)
 	}
-
-	/// Get the schema type for a nested field.
-	///
-	/// This is used when traversing into nested objects to determine their schema type.
-	fn get_nested_type(&self, parent_type: &str, field: &str) -> Option<String>;
 }
 
-/// Schema lookup using built-in Kubernetes type schemas.
-///
-/// This uses the hardcoded merge key information extracted from Kubernetes API
-/// type definitions.
-#[derive(Debug)]
-pub struct BuiltinSchemaLookup {
-	/// The OpenAPI schema type for the root resource.
-	root_type: String,
-	/// The kind of the resource.
+#[derive(Debug, Deserialize, Serialize)]
+struct GroupVersionKind {
+	group: String,
+	version: String,
 	kind: String,
-	/// The merge type (SSA vs SMP) to use for lookups.
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum AdditionalProperties {
+	Schema(Box<SchemaNode>),
+	Allowed(bool),
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct SchemaNode {
+	#[serde(rename = "$ref", skip_serializing_if = "Option::is_none")]
+	reference: Option<String>,
+	#[serde(skip_serializing_if = "HashMap::is_empty")]
+	properties: HashMap<String, SchemaNode>,
+	#[serde(skip_serializing_if = "Vec::is_empty")]
+	all_of: Vec<SchemaNode>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	items: Option<Box<SchemaNode>>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	additional_properties: Option<AdditionalProperties>,
+	#[serde(
+		rename = "x-kubernetes-group-version-kind",
+		skip_serializing_if = "Vec::is_empty"
+	)]
+	gvks: Vec<GroupVersionKind>,
+	#[serde(
+		rename = "x-kubernetes-patch-strategy",
+		skip_serializing_if = "Option::is_none"
+	)]
+	patch_strategy: Option<String>,
+	#[serde(
+		rename = "x-kubernetes-patch-merge-key",
+		skip_serializing_if = "Option::is_none"
+	)]
+	patch_merge_key: Option<String>,
+	#[serde(
+		rename = "x-kubernetes-list-type",
+		skip_serializing_if = "Option::is_none"
+	)]
+	list_type: Option<String>,
+	#[serde(
+		rename = "x-kubernetes-list-map-keys",
+		skip_serializing_if = "Vec::is_empty"
+	)]
+	list_map_keys: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct OpenApiDocument {
+	schemas: HashMap<String, SchemaNode>,
+}
+
+#[derive(Deserialize)]
+pub struct OpenApiV3 {
+	components: OpenApiComponents,
+}
+
+#[derive(Deserialize)]
+struct OpenApiComponents {
+	schemas: OpenApiDocument,
+}
+
+impl OpenApiV3 {
+	pub fn into_document(self) -> OpenApiDocument {
+		self.components.schemas
+	}
+}
+
+impl OpenApiDocument {
+	pub fn schema(&self, api_version: &str, kind: &str) -> Option<OpenApiSchema<'_>> {
+		self.root(api_version, kind).map(|root| {
+			OpenApiSchema::from_root(
+				SchemaSource::Live(self),
+				Some(root),
+				MergeType::StrategicMergePatch,
+			)
+		})
+	}
+
+	fn root(&self, api_version: &str, kind: &str) -> Option<&SchemaNode> {
+		let (group, version) = api_version.split_once('/').unwrap_or(("", api_version));
+		self.schemas.values().find(|node| {
+			node.gvks
+				.iter()
+				.any(|gvk| gvk.group == group && gvk.version == version && gvk.kind == kind)
+		})
+	}
+}
+
+#[derive(Debug)]
+enum SchemaSource<'a> {
+	Live(&'a OpenApiDocument),
+	Bundled,
+}
+
+impl<'a> SchemaSource<'a> {
+	fn component(&self, name: &str) -> Option<&'a SchemaNode> {
+		match self {
+			Self::Live(document) => document.schemas.get(name),
+			Self::Bundled => bundled::component(name),
+		}
+	}
+
+	fn reference(&self, reference: &str) -> Option<&'a SchemaNode> {
+		let name = reference
+			.strip_prefix("#/components/schemas/")
+			.or_else(|| reference.strip_prefix("#/definitions/"))?;
+		if name.contains('~') {
+			self.component(&name.replace("~1", "/").replace("~0", "~"))
+		} else {
+			self.component(name)
+		}
+	}
+}
+
+pub type BuiltinSchemaLookup = OpenApiSchema<'static>;
+
+/// A resource's root schema and the document that resolves its references.
+#[derive(Debug)]
+pub struct OpenApiSchema<'a> {
+	source: SchemaSource<'a>,
+	root: Option<&'a SchemaNode>,
 	merge_type: MergeType,
 }
 
-impl BuiltinSchemaLookup {
-	/// Create a new schema lookup for a resource.
-	///
-	/// Uses `StrategicMergePatch` merge keys by default (matches kubectl behavior).
+impl OpenApiSchema<'static> {
 	pub fn new(api_version: &str, kind: &str) -> Self {
-		Self::with_merge_type(api_version, kind, MergeType::default())
+		Self::with_merge_type(api_version, kind, MergeType::StrategicMergePatch)
 	}
 
-	/// Create a new schema lookup with a specific merge type.
 	pub fn with_merge_type(api_version: &str, kind: &str, merge_type: MergeType) -> Self {
-		let root_type = builtin_schemas::gvk_to_schema_type(api_version, kind);
-		Self {
-			root_type,
-			kind: kind.to_string(),
+		Self::from_root(
+			SchemaSource::Bundled,
+			bundled::root(api_version, kind),
 			merge_type,
-		}
+		)
 	}
 
-	/// Create a schema lookup for a specific OpenAPI type.
-	///
-	/// This is useful for testing or when you know the exact schema type.
-	/// Uses `StrategicMergePatch` merge keys by default.
 	pub fn for_type(schema_type: &str) -> Self {
-		Self {
-			root_type: schema_type.to_string(),
-			kind: String::new(),
-			merge_type: MergeType::default(),
-		}
+		Self::for_type_with_merge_type(schema_type, MergeType::StrategicMergePatch)
 	}
 
-	/// Create a schema lookup for a specific OpenAPI type with a specific merge type.
 	pub fn for_type_with_merge_type(schema_type: &str, merge_type: MergeType) -> Self {
+		Self::from_root(
+			SchemaSource::Bundled,
+			bundled::component(schema_type),
+			merge_type,
+		)
+	}
+}
+
+impl<'a> OpenApiSchema<'a> {
+	fn from_root(
+		source: SchemaSource<'a>,
+		root: Option<&'a SchemaNode>,
+		merge_type: MergeType,
+	) -> Self {
 		Self {
-			root_type: schema_type.to_string(),
-			kind: String::new(),
+			source,
+			root,
 			merge_type,
 		}
 	}
 
-	/// Resolve a JSON path to a schema type.
-	///
-	/// This handles the mapping from JSON paths to OpenAPI schema types,
-	/// including nested types like PodTemplateSpec.spec -> PodSpec.
-	fn resolve_schema_type(&self, path: &str) -> String {
-		// Common path patterns for workload resources
-		// Deployment/StatefulSet/DaemonSet/ReplicaSet: spec.template.spec -> PodSpec
-		// Job: spec.template.spec -> PodSpec
-		// CronJob: spec.jobTemplate.spec.template.spec -> PodSpec
-		// Pod: spec -> PodSpec
-
-		let _path_parts: Vec<&str> = path.split('.').collect();
-
-		// Check for PodSpec patterns
-		if path.ends_with("spec.template.spec") || path == "spec.template.spec" {
-			return "io.k8s.api.core.v1.PodSpec".to_string();
+	fn at(&self, path: &str) -> Option<&'a SchemaNode> {
+		let mut node = self.root?;
+		for part in path.split('.').filter(|segment| !segment.is_empty()) {
+			node = if part == "[]" {
+				self.find(node, |node| node.items.as_deref())?
+			} else {
+				self.find(node, |node| node.properties.get(part))
+					.or_else(|| {
+						self.find(node, |node| match node.additional_properties.as_ref()? {
+							AdditionalProperties::Schema(schema) => Some(schema.as_ref()),
+							AdditionalProperties::Allowed(_) => None,
+						})
+					})?
+			};
 		}
-		if path.starts_with("spec.template.spec.") {
-			let remainder = path.strip_prefix("spec.template.spec.").unwrap();
-			return self.resolve_podspec_path(remainder);
-		}
-
-		// Pod direct spec
-		if self.kind == "Pod" && path == "spec" {
-			return "io.k8s.api.core.v1.PodSpec".to_string();
-		}
-		if self.kind == "Pod" && path.starts_with("spec.") {
-			let remainder = path.strip_prefix("spec.").unwrap();
-			return self.resolve_podspec_path(remainder);
-		}
-
-		// CronJob pattern
-		if path.ends_with("spec.jobTemplate.spec.template.spec") {
-			return "io.k8s.api.core.v1.PodSpec".to_string();
-		}
-		if path.starts_with("spec.jobTemplate.spec.template.spec.") {
-			let remainder = path
-				.strip_prefix("spec.jobTemplate.spec.template.spec.")
-				.unwrap();
-			return self.resolve_podspec_path(remainder);
-		}
-
-		// Service spec
-		if self.kind == "Service" && path == "spec" {
-			return "io.k8s.api.core.v1.ServiceSpec".to_string();
-		}
-		if self.kind == "Service" && path.starts_with("spec.") {
-			return "io.k8s.api.core.v1.ServiceSpec".to_string();
-		}
-
-		// Default to root type with path
-		self.root_type.clone()
+		Some(node)
 	}
 
-	/// Resolve a path to (schema_type, field_name) for lookups.
-	fn resolve_path<'a>(&self, path: &'a str) -> Option<(String, &'a str)> {
-		let field_name = path.rsplit('.').next()?;
-		let parent_path = path.rfind('.').map(|pos| &path[..pos]).unwrap_or("");
-
-		let schema_type = if parent_path.is_empty() {
-			self.root_type.clone()
-		} else {
-			self.resolve_schema_type(parent_path)
-		};
-
-		Some((schema_type, field_name))
-	}
-
-	/// Resolve a path within PodSpec to the appropriate schema type.
-	///
-	/// When used by `get_merge_key`, the path is the parent path (everything except
-	/// the field name). So if we're looking up `containers.env`, the path is `containers`
-	/// and we need to return Container (the type that contains `env`).
-	fn resolve_podspec_path(&self, path: &str) -> String {
-		// When path ends with a container array field, return the element type
-		// because we're looking for the schema that contains child fields
-		if path == "containers" || path == "initContainers" {
-			return "io.k8s.api.core.v1.Container".to_string();
-		}
-		if path == "ephemeralContainers" {
-			return "io.k8s.api.core.v1.EphemeralContainer".to_string();
-		}
-
-		// Nested within containers (e.g., containers.mycontainer.env)
-		if path.starts_with("containers.") || path.starts_with("initContainers.") {
-			return "io.k8s.api.core.v1.Container".to_string();
-		}
-		if path.starts_with("ephemeralContainers.") {
-			return "io.k8s.api.core.v1.EphemeralContainer".to_string();
-		}
-
-		"io.k8s.api.core.v1.PodSpec".to_string()
-	}
-}
-
-impl SchemaLookup for BuiltinSchemaLookup {
-	fn get_merge_keys(&self, path: &str) -> Option<MergeKeys<'_>> {
-		let (schema_type, field_name) = self.resolve_path(path)?;
-		builtin_schemas::get_merge_keys(&schema_type, field_name, self.merge_type)
-			.map(MergeKeys::Static)
-	}
-
-	fn get_patch_strategies(&self, path: &str) -> &[PatchStrategy] {
-		let Some((schema_type, field_name)) = self.resolve_path(path) else {
-			return &[];
-		};
-		builtin_schemas::get_patch_strategies(&schema_type, field_name).unwrap_or(&[])
-	}
-
-	fn get_nested_type(&self, parent_type: &str, field: &str) -> Option<String> {
-		builtin_schemas::get_embedded_schema(parent_type, field).map(|s| s.to_string())
-	}
-}
-
-/// A schema lookup that combines multiple sources.
-///
-/// This tries the built-in schemas first, then falls back to pre-fetched
-/// OpenAPI schema data with path-to-type resolution.
-pub struct CombinedSchemaLookup {
-	builtin: BuiltinSchemaLookup,
-	/// Root schema type for this resource (e.g., "io.k8s.api.apps.v1.Deployment").
-	root_type: String,
-	/// Pre-fetched merge key data from OpenAPI.
-	/// Map of "type.field" -> merge_keys (supports composite keys)
-	openapi_merge_keys: std::collections::HashMap<String, Vec<String>>,
-	/// Pre-fetched patch strategy data from OpenAPI.
-	/// Map of "type.field" -> patch strategies (parsed from x-kubernetes-patch-strategy)
-	openapi_patch_strategies: std::collections::HashMap<String, Vec<PatchStrategy>>,
-	/// Type references from OpenAPI.
-	/// Map of "type.field" -> referenced type name for path resolution.
-	openapi_type_refs: std::collections::HashMap<String, String>,
-}
-
-impl CombinedSchemaLookup {
-	/// Create a new combined schema lookup with only built-in schemas.
-	pub fn new(api_version: &str, kind: &str) -> Self {
-		let root_type = builtin_schemas::gvk_to_schema_type(api_version, kind);
-		Self {
-			builtin: BuiltinSchemaLookup::new(api_version, kind),
-			root_type,
-			openapi_merge_keys: std::collections::HashMap::new(),
-			openapi_patch_strategies: std::collections::HashMap::new(),
-			openapi_type_refs: std::collections::HashMap::new(),
-		}
-	}
-
-	/// Create a combined schema lookup with pre-fetched OpenAPI data.
-	///
-	/// # Arguments
-	/// * `api_version` - The API version of the resource
-	/// * `kind` - The kind of the resource
-	/// * `openapi_merge_keys` - Map of "type.field" -> merge_keys from OpenAPI
-	/// * `openapi_patch_strategies` - Map of "type.field" -> strategies from OpenAPI
-	/// * `openapi_type_refs` - Map of "type.field" -> referenced type for path resolution
-	pub fn with_openapi_data(
-		api_version: &str,
-		kind: &str,
-		openapi_merge_keys: std::collections::HashMap<String, Vec<String>>,
-		openapi_patch_strategies: std::collections::HashMap<String, Vec<PatchStrategy>>,
-		openapi_type_refs: std::collections::HashMap<String, String>,
-	) -> Self {
-		let root_type = builtin_schemas::gvk_to_schema_type(api_version, kind);
-		Self {
-			builtin: BuiltinSchemaLookup::new(api_version, kind),
-			root_type,
-			openapi_merge_keys,
-			openapi_patch_strategies,
-			openapi_type_refs,
-		}
-	}
-
-	/// Look up merge keys for a type.field pair.
-	fn lookup_merge_keys(&self, type_name: &str, field: &str) -> Option<&[String]> {
-		let key = format!("{}.{}", type_name, field);
-		self.openapi_merge_keys.get(&key).map(|v| v.as_slice())
-	}
-
-	/// Look up patch strategies for a type.field pair.
-	fn lookup_patch_strategies(&self, type_name: &str, field: &str) -> Option<&[PatchStrategy]> {
-		let key = format!("{}.{}", type_name, field);
-		self.openapi_patch_strategies
-			.get(&key)
-			.map(|v| v.as_slice())
-	}
-
-	/// Look up the referenced type for a type.field pair.
-	fn lookup_type_ref(&self, type_name: &str, field: &str) -> Option<String> {
-		let key = format!("{}.{}", type_name, field);
-		self.openapi_type_refs.get(&key).cloned()
-	}
-
-	/// Resolve a path to a (parent_type, field) pair using the type reference chain.
-	///
-	/// For path "spec.template.spec.containers" and root type "Deployment":
-	/// 1. Look up "Deployment.spec" -> "DeploymentSpec"
-	/// 2. Look up "DeploymentSpec.template" -> "PodTemplateSpec"
-	/// 3. Look up "PodTemplateSpec.spec" -> "PodSpec"
-	/// 4. Return ("PodSpec", "containers")
-	///
-	/// For paths that traverse INTO array elements (e.g., "spec.items.myitem.nested"
-	/// where "items" is an array with merge key and "myitem" is a key value):
-	/// 1. Look up "Root.spec" -> "Spec"
-	/// 2. Look up "Spec.items" -> "Item" (the array item type)
-	/// 3. "myitem" has no type ref in Item, so we stay at Item type
-	/// 4. Look up "Item.nested" -> return ("Item", "nested")
-	fn resolve_path(&self, path: &str) -> Option<(String, String)> {
-		let parts: Vec<&str> = path.split('.').collect();
-		if parts.is_empty() {
-			return None;
-		}
-
-		let mut current_type = self.root_type.clone();
-
-		// Walk through all but the last segment to find the parent type
-		for &segment in &parts[..parts.len() - 1] {
-			// Try to look up the type ref for this segment
-			if let Some(next_type) = self.lookup_type_ref(&current_type, segment) {
-				current_type = next_type;
+	fn find<T>(
+		&self,
+		node: &'a SchemaNode,
+		select: impl Fn(&'a SchemaNode) -> Option<T>,
+	) -> Option<T> {
+		let mut pending = vec![node];
+		let mut visited = HashSet::new();
+		while let Some(node) = pending.pop() {
+			if let Some(value) = select(node) {
+				return Some(value);
 			}
-			// If lookup fails, this segment might be an array element identifier
-			// (merge key value like "mycontainer" in "containers.mycontainer.env").
-			// In that case, stay at the current type (which should be the array item type
-			// from the previous segment's lookup).
+			pending.extend(node.all_of.iter().rev());
+			if let Some(reference) = node.reference.as_deref() {
+				if visited.insert(reference) {
+					pending.extend(self.source.reference(reference));
+				}
+			}
 		}
+		None
+	}
 
-		let field = parts.last()?.to_string();
-		Some((current_type, field))
+	fn strategy(&self, node: &'a SchemaNode, strategy: PatchStrategy) -> bool {
+		self.find(node, |node| node.patch_strategy.as_deref())
+			.is_some_and(|strategies| {
+				strategies
+					.split(',')
+					.any(|value| value.trim().parse() == Ok(strategy))
+			})
 	}
 }
 
-impl SchemaLookup for CombinedSchemaLookup {
+impl SchemaLookup for OpenApiSchema<'_> {
 	fn get_merge_keys(&self, path: &str) -> Option<MergeKeys<'_>> {
-		// Try builtin first
-		if let Some(keys) = self.builtin.get_merge_keys(path) {
-			return Some(keys);
+		let node = self.at(path)?;
+		if self.merge_type == MergeType::ServerSideApply {
+			match self.find(node, |node| node.list_type.as_deref()) {
+				Some("map") => {
+					return self.find(node, |node| {
+						(!node.list_map_keys.is_empty())
+							.then_some(MergeKeys::Borrowed(&node.list_map_keys))
+					})
+				}
+				Some(_) => return None,
+				None => {}
+			}
 		}
-
-		// Fall back to pre-fetched OpenAPI data with path resolution
-		let (parent_type, field) = self.resolve_path(path)?;
-		self.lookup_merge_keys(&parent_type, &field)
-			.map(MergeKeys::Borrowed)
+		if self.strategy(node, PatchStrategy::Merge) {
+			return self
+				.find(node, |node| node.patch_merge_key.as_deref())
+				.map(MergeKeys::Single);
+		}
+		None
 	}
 
-	fn get_patch_strategies(&self, path: &str) -> &[PatchStrategy] {
-		// Try builtin first
-		let builtin_strategies = self.builtin.get_patch_strategies(path);
-		if !builtin_strategies.is_empty() {
-			return builtin_strategies;
-		}
-
-		// Fall back to pre-fetched OpenAPI data with path resolution
-		let Some((parent_type, field)) = self.resolve_path(path) else {
-			return &[];
-		};
-		self.lookup_patch_strategies(&parent_type, &field)
-			.unwrap_or(&[])
-	}
-
-	fn get_nested_type(&self, parent_type: &str, field: &str) -> Option<String> {
-		// Try builtin first
-		if let Some(t) = self.builtin.get_nested_type(parent_type, field) {
-			return Some(t);
-		}
-
-		// Fall back to OpenAPI type refs
-		self.lookup_type_ref(parent_type, field)
+	fn has_strategy(&self, path: &str, strategy: PatchStrategy) -> bool {
+		self.at(path)
+			.is_some_and(|node| self.strategy(node, strategy))
 	}
 }
-
 #[cfg(test)]
 mod tests {
-	use std::collections::HashMap;
 
 	use rstest::rstest;
 
@@ -445,9 +345,9 @@ mod tests {
 	// Default merge type is StrategicMergePatch, so ports use single key
 	#[case("apps/v1", "Deployment", "spec.template.spec.containers", Some(vec!["name"]))]
 	#[case("apps/v1", "Deployment", "spec.template.spec.volumes", Some(vec!["name"]))]
-	#[case("apps/v1", "Deployment", "spec.template.spec.containers.env", Some(vec!["name"]))]
-	#[case("apps/v1", "Deployment", "spec.template.spec.containers.ports", Some(vec!["containerPort"]))]
-	#[case("apps/v1", "Deployment", "spec.template.spec.containers.volumeMounts", Some(vec!["mountPath"]))]
+	#[case("apps/v1", "Deployment", "spec.template.spec.containers.[].env", Some(vec!["name"]))]
+	#[case("apps/v1", "Deployment", "spec.template.spec.containers.[].ports", Some(vec!["containerPort"]))]
+	#[case("apps/v1", "Deployment", "spec.template.spec.containers.[].volumeMounts", Some(vec!["mountPath"]))]
 	#[case("apps/v1", "Deployment", "spec.template.spec.initContainers", Some(vec!["name"]))]
 	#[case("v1", "Pod", "spec.containers", Some(vec!["name"]))]
 	#[case("v1", "Pod", "spec.volumes", Some(vec!["name"]))]
@@ -487,82 +387,112 @@ mod tests {
 	}
 
 	#[test]
-	fn test_combined_lookup_with_openapi_data() {
-		// Simulate a CRD: MyCRD with spec.items (array by "name") containing nested children (array by "id")
-		// Note: gvk_to_schema_type("example.com/v1", "MyCRD") produces "io.k8s.api.example_com.v1.MyCRD"
-		let root_type = "io.k8s.api.example_com.v1.MyCRD";
-
-		let mut merge_keys = HashMap::new();
-		merge_keys.insert(
-			"io.k8s.api.example_com.v1.MyCRDSpec.items".to_string(),
-			vec!["name".to_string()],
-		);
-		merge_keys.insert(
-			"io.k8s.api.example_com.v1.Item.children".to_string(),
-			vec!["id".to_string()],
-		);
-
-		let mut type_refs = HashMap::new();
-		type_refs.insert(
-			format!("{}.spec", root_type),
-			"io.k8s.api.example_com.v1.MyCRDSpec".to_string(),
-		);
-		type_refs.insert(
-			"io.k8s.api.example_com.v1.MyCRDSpec.items".to_string(),
-			"io.k8s.api.example_com.v1.Item".to_string(),
-		);
-		type_refs.insert(
-			"io.k8s.api.example_com.v1.Item.children".to_string(),
-			"io.k8s.api.example_com.v1.Child".to_string(),
-		);
-
-		let lookup = CombinedSchemaLookup::with_openapi_data(
-			"example.com/v1",
-			"MyCRD",
-			merge_keys,
-			HashMap::new(),
-			type_refs,
-		);
-
-		// Test: spec.items should have merge key "name"
-		let keys = lookup.get_merge_keys("spec.items");
-		assert_eq!(
-			keys.as_ref().map(|k| k.into_iter().collect::<Vec<_>>()),
-			Some(vec!["name"])
-		);
-
-		// Test: spec.items.myitem.children should have merge key "id"
-		// This tests the array element path handling - "myitem" is a merge key value
-		let keys = lookup.get_merge_keys("spec.items.myitem.children");
-		assert_eq!(
-			keys.as_ref().map(|k| k.into_iter().collect::<Vec<_>>()),
-			Some(vec!["id"])
-		);
-
-		// Test: spec.items.anotheritem.children should also work with different key value
-		let keys = lookup.get_merge_keys("spec.items.anotheritem.children");
-		assert_eq!(
-			keys.as_ref().map(|k| k.into_iter().collect::<Vec<_>>()),
-			Some(vec!["id"])
-		);
+	fn walks_live_inline_and_referenced_schemas_without_kind_or_path_conventions() {
+		let doc = serde_json::json!({"components": {"schemas": {
+			"arbitrary name": {
+				"x-kubernetes-group-version-kind": [{"group":"example.com","version":"v7","kind":"Widget"}],
+				"properties": {
+					"spec": {"properties": {
+						"items": {"x-kubernetes-patch-merge-key":"id","x-kubernetes-patch-strategy":"merge",
+							"items":{"allOf":[{"$ref":"#/components/schemas/Entry"}]}},
+						"labels": {"additionalProperties": {"properties": {
+							"entries":{"x-kubernetes-patch-merge-key":"name","x-kubernetes-patch-strategy":"merge"}
+						}}}
+					}}
+				}
+			},
+			"Entry": {"properties":{"children":{"x-kubernetes-patch-merge-key":"code","x-kubernetes-patch-strategy":"merge,retainKeys"}}}
+		}}});
+		let document: super::OpenApiV3 = serde_json::from_value(doc).unwrap();
+		let lookup = document.into_document();
+		let lookup = lookup.schema("example.com/v7", "Widget").unwrap();
+		let key = |path| {
+			lookup
+				.get_merge_keys(path)
+				.unwrap()
+				.into_iter()
+				.collect::<Vec<_>>()
+				.join(",")
+		};
+		assert_eq!(key("spec.items"), "id");
+		assert_eq!(key("spec.items.[].children"), "code");
+		assert_eq!(key("spec.labels.some-label.entries"), "name");
+		assert!(lookup.has_retain_keys("spec.items.[].children"));
+		assert!(lookup
+			.get_merge_keys("spec.items.unknown.children")
+			.is_none());
+		assert!(BuiltinSchemaLookup::new("example.com/v7", "Widget")
+			.get_merge_keys("spec.template.spec.containers")
+			.is_none());
 	}
 
 	#[test]
-	fn test_combined_lookup_falls_back_to_builtin() {
-		// CombinedSchemaLookup should fall back to builtin for standard K8s types
-		let lookup = CombinedSchemaLookup::new("apps/v1", "Deployment");
-
-		// These should work via builtin fallback
-		let keys = lookup.get_merge_keys("spec.template.spec.containers");
-		assert_eq!(
-			keys.as_ref().map(|k| k.into_iter().collect::<Vec<_>>()),
-			Some(vec!["name"])
+	fn handles_reference_cycles_and_explicit_atomic_lists() {
+		let document: OpenApiDocument = serde_json::from_value(serde_json::json!({
+			"A": {"allOf":[{"$ref":"#/definitions/A"}], "properties":{"values":{
+				"x-kubernetes-list-type":"atomic", "x-kubernetes-patch-strategy":"merge",
+				"x-kubernetes-patch-merge-key":"id"
+			}}}
+		}))
+		.unwrap();
+		let schema = OpenApiSchema::from_root(
+			SchemaSource::Live(&document),
+			document.schemas.get("A"),
+			MergeType::ServerSideApply,
 		);
+		assert!(schema.get_merge_keys("values").is_none());
+		assert!(schema.get_merge_keys("missing").is_none());
+	}
+	#[rstest]
+	#[case("v1", "Pod", true)]
+	#[case("apps/v1", "Deployment", true)]
+	#[case("batch/v1", "CronJob", true)]
+	#[case("networking.k8s.io/v1", "Ingress", true)]
+	#[case("custom.example.com/v1", "Widget", false)]
+	#[case("v2", "Pod", false)]
+	fn bundled_schema_coverage_is_per_resource(
+		#[case] version: &str,
+		#[case] kind: &str,
+		#[case] exists: bool,
+	) {
+		assert_eq!(bundled::root(version, kind).is_some(), exists);
+	}
 
-		let keys = lookup.get_merge_keys("spec.template.spec.containers.env");
-		assert_eq!(
-			keys.as_ref().map(|k| k.into_iter().collect::<Vec<_>>()),
-			Some(vec!["name"])
-		);
+	#[rstest]
+	#[case("ServiceSpec", "ports", &["port"], &["port", "protocol"])]
+	#[case("Container", "ports", &["containerPort"], &["containerPort", "protocol"])]
+	#[case("PodSpec", "topologySpreadConstraints", &["topologyKey"], &["topologyKey", "whenUnsatisfiable"])]
+	#[case("PodSpec", "containers", &["name"], &["name"])]
+	fn bundled_schema_distinguishes_strategic_and_apply_keys(
+		#[case] name: &str,
+		#[case] field: &str,
+		#[case] smp: &[&str],
+		#[case] ssa: &[&str],
+	) {
+		let name = format!("io.k8s.api.core.v1.{name}");
+		for (mode, expected) in [
+			(MergeType::StrategicMergePatch, smp),
+			(MergeType::ServerSideApply, ssa),
+		] {
+			let lookup = BuiltinSchemaLookup::for_type_with_merge_type(&name, mode);
+			assert_eq!(
+				lookup
+					.get_merge_keys(field)
+					.unwrap()
+					.into_iter()
+					.collect::<Vec<_>>(),
+				expected
+			);
+		}
+	}
+
+	#[test]
+	fn unknown_type_or_field_has_no_merge_keys() {
+		assert!(BuiltinSchemaLookup::for_type("unknown")
+			.get_merge_keys("containers")
+			.is_none());
+		assert!(BuiltinSchemaLookup::new("v1", "Pod")
+			.get_merge_keys("spec.unknownField")
+			.is_none());
 	}
 }

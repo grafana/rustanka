@@ -11,6 +11,7 @@ pub mod openapi;
 pub(crate) mod order;
 pub mod output;
 pub mod redacted_object;
+pub(crate) mod resource;
 
 /// Kubernetes API resource scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

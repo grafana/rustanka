@@ -12,6 +12,7 @@ use super::{
 		DIRECTIVE_RETAIN_KEYS,
 	},
 	schema::{MergeKeys, SchemaLookup},
+	types::PatchStrategy,
 };
 
 /// Options controlling merge behavior.
@@ -158,7 +159,7 @@ fn merge_patch_arrays_by_key(
 		// Check if there's a matching deletion item with directives to merge
 		if let Some(deletion_item) = deletion_index.get(&key_value) {
 			// Merge the two items
-			let item_path = format!("{}.{}", path, key_value);
+			let item_path = format!("{path}.[]");
 			let merged = merge_patches(deletion_item, delta_item, schema, &item_path)?;
 			result.push(merged);
 		} else {
@@ -197,13 +198,11 @@ fn get_merge_key_value(item: &Value, merge_keys: &MergeKeys<'_>) -> Option<Strin
 }
 
 /// Check if a value is empty (for patch purposes).
+///
+/// Only an empty object carries no change: an empty array clears a list and
+/// null deletes a field.
 fn is_empty_value(value: &Value) -> bool {
-	match value {
-		Value::Object(map) => map.is_empty(),
-		Value::Array(arr) => arr.is_empty(),
-		Value::Null => false, // Null is a deletion marker, not empty
-		_ => false,
-	}
+	value.as_object().is_some_and(Map::is_empty)
 }
 
 /// Check if a value is a delete directive.
@@ -257,7 +256,11 @@ pub fn apply_strategic_patch_with_options(
 	match (base, patch) {
 		// Both objects - merge fields
 		(Value::Object(base_map), Value::Object(patch_map)) => {
-			apply_patch_to_map(base_map, patch_map, schema, path, options)
+			if schema.has_strategy(path, PatchStrategy::Replace) {
+				Ok(patch.clone())
+			} else {
+				apply_patch_to_map(base_map, patch_map, schema, path, options)
+			}
 		}
 
 		// Both arrays with merge keys - strategic merge
@@ -525,7 +528,7 @@ fn apply_patch_to_array_strategic(
 			continue;
 		};
 
-		let item_path = format!("{}.{}", path, key_value);
+		let item_path = format!("{path}.[]");
 		let merged = apply_strategic_patch_with_options(
 			&result[base_idx],
 			patch_item,

@@ -146,10 +146,6 @@ pub enum JsonnetImplementation {
 impl JsonnetImplementation {
 	/// Whether output should match the jrsonnet binary rather than go-jsonnet.
 	///
-	/// Asking for a Jsonnet implementation rtk does not have is not an error: it
-	/// evaluates with its own instead, and formats the result the way the one
-	/// that was asked for would have. This says which of those to imitate.
-	///
 	/// A binary counts when its path *ends with* `jrsonnet`, which deliberately
 	/// reads the path as a string rather than as components — a
 	/// `.../my-jrsonnet` is taken at its word, while a `.../jrsonnet-0.5` is
@@ -203,9 +199,9 @@ impl FromStr for JsonnetImplementation {
 			"c++" | "cxx" | "reference" => Ok(JsonnetImplementation::Reference),
 			"go" | "go-jsonnet" => Ok(JsonnetImplementation::GoJsonnet),
 			"jrsonnet" => Ok(JsonnetImplementation::Jrsonnet),
-			_ if s.starts_with("binary:") => Ok(JsonnetImplementation::Binary(
-				s.trim_start_matches("binary:").into(),
-			)),
+			_ if s.starts_with("binary:") && s.len() > "binary:".len() => {
+				Ok(JsonnetImplementation::Binary(s["binary:".len()..].into()))
+			}
 			_ => Err(JsonnetImplementationFromStrError(s.into())),
 		}
 	}
@@ -228,7 +224,7 @@ impl JsonSchema for JsonnetImplementation {
 				},
 				{
 					"type": "string",
-					"pattern": "^binary:.*",
+					"pattern": "^binary:.+",
 				},
 			]
 		})

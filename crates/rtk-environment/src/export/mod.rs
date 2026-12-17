@@ -520,6 +520,9 @@ pub enum Error {
 	#[error("found invalid Kubernetes object (at {path}): {reason}")]
 	InvalidManifest { path: String, reason: String },
 
+	#[error("unwrapped list item is not an object, but '{got}'")]
+	InvalidListItem { got: &'static str },
+
 	#[error("invalid target pattern {target:?}")]
 	InvalidTarget {
 		target: String,

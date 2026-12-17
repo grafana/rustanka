@@ -11,6 +11,7 @@ use super::{
 	},
 	merge::merge_patches,
 	schema::{MergeKeys, SchemaLookup},
+	types::PatchStrategy,
 };
 
 /// A precondition function that validates a patch before it's returned.
@@ -392,10 +393,10 @@ fn diff_maps(
 	let mut result = Map::new();
 
 	// Check if any ancestor array field has retainKeys strategy.
-	// Path format is like "spec.template.spec.volumes.my-volume-name.nested.deep"
+	// Path format is like "spec.template.spec.volumes.[].nested.deep"
 	// We need to check all parent paths, not just the immediate parent, because
 	// deletions within nested objects of a retainKeys field should still use $retainKeys.
-	let any_ancestor_has_retain_keys = has_retain_keys_ancestor(path, schema);
+	let retains_keys = schema.has_retain_keys(path) || has_retain_keys_ancestor(path, schema);
 
 	// Track if we need $retainKeys directive
 	let mut needs_retain_keys = false;
@@ -420,6 +421,16 @@ fn diff_maps(
 				continue;
 			};
 
+			if from_value.is_object()
+				&& to_value.is_object()
+				&& schema.has_strategy(&field_path, PatchStrategy::Replace)
+			{
+				if from_value != to_value {
+					result.insert(key.clone(), to_value.clone());
+				}
+				continue;
+			}
+
 			// Key exists in both - recurse
 			let diff = diff_values(from_value, to_value, schema, &field_path, options)?;
 			if !is_empty_patch(&diff) {
@@ -439,7 +450,7 @@ fn diff_maps(
 
 			let Some(to_value) = to.get(key) else {
 				// Key deleted
-				if any_ancestor_has_retain_keys {
+				if retains_keys {
 					// For retainKeys fields, we'll use $retainKeys instead of null
 					needs_retain_keys = true;
 				} else {
@@ -457,6 +468,12 @@ fn diff_maps(
 				} else {
 					format!("{}.{}", path, key)
 				};
+				if from_value.is_object()
+					&& to_value.is_object()
+					&& schema.has_strategy(&field_path, PatchStrategy::Replace)
+				{
+					continue;
+				}
 				let diff = diff_values(from_value, to_value, schema, &field_path, options)?;
 				if !is_empty_patch(&diff) {
 					insert_diff_result(&mut result, key, diff);
@@ -494,7 +511,10 @@ fn diff_arrays(
 	// Check if this array has merge keys
 	if let Some(merge_keys) = schema.get_merge_keys(path) {
 		diff_arrays_strategic(from, to, schema, path, &merge_keys, options)
-	} else if is_primitive_array(from) && is_primitive_array(to) {
+	} else if schema.has_strategy(path, PatchStrategy::Merge)
+		&& is_primitive_array(from)
+		&& is_primitive_array(to)
+	{
 		// Primitive array - use $deleteFromPrimitiveList for deletions
 		diff_arrays_primitive(from, to, path, options)
 	} else {
@@ -644,7 +664,7 @@ fn diff_arrays_strategic(
 		};
 
 		// Recurse to find nested changes/deletions
-		let item_path = format!("{}.{}", path, key_value);
+		let item_path = format!("{path}.[]");
 		let diff = diff_values(from_item, to_item, schema, &item_path, options)?;
 		if is_empty_patch(&diff) {
 			continue;
@@ -693,9 +713,8 @@ fn diff_arrays_strategic(
 		}
 	}
 
-	// If no changes, return empty array
 	if result.is_empty() {
-		return Ok(Value::Array(vec![]));
+		return Ok(Value::Object(Map::new()));
 	}
 
 	// Wrap result in an object with $setElementOrder if needed
@@ -856,11 +875,13 @@ fn has_retain_keys_ancestor(path: &str, schema: &dyn SchemaLookup) -> bool {
 	false
 }
 
-/// Check if a patch is empty (no changes).
+/// Check if a diff found no changes.
+///
+/// "No change" is always an empty object. An array is a replacement, so an
+/// empty one clears the list and must reach the patch.
 fn is_empty_patch(patch: &Value) -> bool {
 	match patch {
 		Value::Object(map) => map.is_empty(),
-		Value::Array(arr) => arr.is_empty(),
 		Value::Null => true,
 		_ => false,
 	}
@@ -869,6 +890,9 @@ fn is_empty_patch(patch: &Value) -> bool {
 /// Error type for diff operations.
 #[derive(Debug, thiserror::Error)]
 pub enum DiffError {
+	#[error("JSON merge patch changes conflict with deletions")]
+	JsonMergeConflict,
+
 	#[error("Schema lookup failed: {0}")]
 	SchemaLookup(String),
 
@@ -1626,6 +1650,50 @@ mod tests {
 		);
 	}
 
+	#[rstest]
+	#[case::with_last_applied(Some(json!({"spec": {"template": {"spec": {"containers": [
+		{"name": "app", "args": ["--verbose"]}
+	]}}}})))]
+	#[case::without_last_applied(None)]
+	fn clearing_an_atomic_list_is_kept_in_the_patch(#[case] original: Option<serde_json::Value>) {
+		let current = json!({"spec": {"template": {"spec": {"containers": [
+			{"name": "app", "args": ["--verbose"]}
+		]}}}});
+		let modified = json!({"spec": {"template": {"spec": {"containers": [
+			{"name": "app", "args": []}
+		]}}}});
+		let schema = deployment_schema();
+		let patch =
+			create_three_way_merge_patch(original.as_ref(), &modified, &current, &schema).unwrap();
+		assert_eq!(
+			patch,
+			json!({"spec": {"template": {"spec": {
+				"containers": [{"name": "app", "args": []}],
+				"$setElementOrder/containers": [{"name": "app"}]
+			}}}})
+		);
+		let merged =
+			crate::strategicpatch::merge::apply_strategic_patch(&current, &patch, &schema, "")
+				.unwrap();
+		assert_eq!(merged, modified);
+	}
+
+	#[test]
+	fn strategic_patch_replaces_a_map_when_the_schema_says_so() {
+		let schema = BuiltinSchemaLookup::new("policy/v1", "PodDisruptionBudget");
+		let original = json!({"spec":{"selector":{"matchLabels":{"app":"original"}}}});
+		let live =
+			json!({"spec":{"selector":{"matchLabels":{"app":"original", "injected":"extra"}}}});
+		let desired = json!({"spec":{"selector":{}}});
+		let patch =
+			create_three_way_merge_patch(Some(&original), &desired, &live, &schema).unwrap();
+		assert_eq!(patch, desired);
+		let merged =
+			crate::strategicpatch::merge::apply_strategic_patch(&live, &patch, &schema, "")
+				.unwrap();
+		assert_eq!(merged, desired);
+	}
+
 	#[test]
 	fn test_diff_primitive_array_deletion() {
 		// When items are removed from a primitive array, generate $deleteFromPrimitiveList
@@ -1636,7 +1704,14 @@ mod tests {
 			"finalizers": ["kubernetes.io/pv-protection"]
 		});
 		let options = DiffOptions::default();
-		let diff = diff_values(&from, &to, &deployment_schema(), "", &options).unwrap();
+		let diff = diff_values(
+			&from,
+			&to,
+			&BuiltinSchemaLookup::for_type("io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"),
+			"",
+			&options,
+		)
+		.unwrap();
 
 		// Should generate the $deleteFromPrimitiveList directive
 		assert_eq!(
@@ -1657,7 +1732,14 @@ mod tests {
 			"finalizers": ["kubernetes.io/pv-protection", "custom-finalizer"]
 		});
 		let options = DiffOptions::default();
-		let diff = diff_values(&from, &to, &deployment_schema(), "", &options).unwrap();
+		let diff = diff_values(
+			&from,
+			&to,
+			&BuiltinSchemaLookup::for_type("io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"),
+			"",
+			&options,
+		)
+		.unwrap();
 
 		assert_eq!(diff, json!({}));
 	}
@@ -1672,7 +1754,14 @@ mod tests {
 			"finalizers": ["kubernetes.io/pv-protection", "custom-finalizer"]
 		});
 		let options = DiffOptions::default();
-		let diff = diff_values(&from, &to, &deployment_schema(), "", &options).unwrap();
+		let diff = diff_values(
+			&from,
+			&to,
+			&BuiltinSchemaLookup::for_type("io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"),
+			"",
+			&options,
+		)
+		.unwrap();
 
 		// Should include the full array for additions
 		assert_eq!(
@@ -1687,20 +1776,27 @@ mod tests {
 	fn test_diff_primitive_array_both_add_and_delete() {
 		// When both additions and deletions occur
 		let from = json!({
-			"args": ["--verbose", "--old-flag"]
+			"finalizers": ["--verbose", "--old-flag"]
 		});
 		let to = json!({
-			"args": ["--verbose", "--new-flag"]
+			"finalizers": ["--verbose", "--new-flag"]
 		});
 		let options = DiffOptions::default();
-		let diff = diff_values(&from, &to, &deployment_schema(), "", &options).unwrap();
+		let diff = diff_values(
+			&from,
+			&to,
+			&BuiltinSchemaLookup::for_type("io.k8s.apimachinery.pkg.apis.meta.v1.ObjectMeta"),
+			"",
+			&options,
+		)
+		.unwrap();
 
 		// Should include both the new array and the deletion directive
 		assert_eq!(
 			diff,
 			json!({
-				"args": ["--verbose", "--new-flag"],
-				"$deleteFromPrimitiveList/args": ["--old-flag"]
+				"finalizers": ["--verbose", "--new-flag"],
+				"$deleteFromPrimitiveList/finalizers": ["--old-flag"]
 			})
 		);
 	}
@@ -1720,7 +1816,7 @@ mod tests {
 
 		let options = DiffOptions::default();
 		// Use a path that indicates this is inside a volumes array (which has retainKeys)
-		let diff = diff_values(&from, &to, &podspec_schema(), "volumes.my-vol", &options).unwrap();
+		let diff = diff_values(&from, &to, &podspec_schema(), "volumes.[]", &options).unwrap();
 
 		assert_eq!(
 			diff,
@@ -1754,7 +1850,7 @@ mod tests {
 
 		let options = DiffOptions::default();
 		// Path indicates we're inside a volumes array element
-		let diff = diff_values(&from, &to, &podspec_schema(), "volumes.my-vol", &options).unwrap();
+		let diff = diff_values(&from, &to, &podspec_schema(), "volumes.[]", &options).unwrap();
 
 		// Deletions within the configMap nested object should use $retainKeys
 		// because volumes has retainKeys strategy
