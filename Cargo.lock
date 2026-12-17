@@ -3319,6 +3319,7 @@ dependencies = [
  "insta",
  "jrsonnet-lexer",
  "rowan",
+ "stacker",
  "strip-ansi-escapes",
  "thiserror 2.0.18",
 ]
@@ -4690,6 +4691,7 @@ dependencies = [
  "rtk-diff",
  "rtk-environments",
  "rtk-jsonnet",
+ "rtk-jsonnet-fmt",
  "rtk-k8s",
  "rtk-k8s-mock",
  "rtk-spec",
@@ -4699,6 +4701,8 @@ dependencies = [
  "serde",
  "serde-saphyr 2.1.1",
  "serde_json",
+ "smallvec",
+ "stacker",
  "tabwriter",
  "tempfile",
  "thiserror 2.0.18",
@@ -4800,6 +4804,16 @@ version = "0.5.0-pre99"
 dependencies = [
  "rtk-spec",
  "serde",
+]
+
+[[package]]
+name = "rtk-jsonnet-fmt"
+version = "0.5.0-pre99"
+dependencies = [
+ "hashbrown 0.17.1",
+ "jrsonnet-rowan-parser",
+ "rstest",
+ "stacker",
 ]
 
 [[package]]

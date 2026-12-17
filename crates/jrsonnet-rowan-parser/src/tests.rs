@@ -5,6 +5,31 @@ use hi_doc::{Formatting, SnippetBuilder, Text};
 
 use crate::{AstNode, parse};
 
+#[test]
+fn large_flat_array() {
+	let input = format!("[{}]", "0,".repeat(1_000_000));
+	let (_, errors) = parse(&input);
+	assert!(errors.is_empty(), "{errors:?}");
+}
+
+/// Unwinding a deep nest at the end of input inspects the same token once per
+/// level, which is progress and not a stuck parser. The old guard tripped at
+/// about 17k and 12k levels of these; the thread's stack is for rowan dropping the tree, which
+/// recurses.
+#[test]
+fn deep_nest_unwinding_at_eof() {
+	std::thread::Builder::new()
+		.stack_size(512 << 20)
+		.spawn(|| {
+			for input in [format!("{}1", "-".repeat(18_000)), "[".repeat(13_000)] {
+				parse(&input);
+			}
+		})
+		.unwrap()
+		.join()
+		.unwrap();
+}
+
 fn process(text: &str) -> String {
 	use std::fmt::Write;
 	let mut out = String::new();
@@ -301,4 +326,14 @@ fn unary_plus_number() {
 #[test]
 fn unary_plus_object() {
 	expect_no_errors("{ foo:: +{ bar: 1 } }");
+}
+
+// Input that ends where a token is still required used to trip the parser's
+// "already at end" assertion instead of being reported.
+#[test]
+fn truncated_input_is_an_error() {
+	for src in ["{", "{a", "{ a: 1, // c }", "import", "local x = import"] {
+		let (_, errors) = crate::parse(src);
+		assert!(!errors.is_empty(), "expected parse errors for {src:?}");
+	}
 }
