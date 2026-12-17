@@ -1,0 +1,61 @@
+[
+  {
+    "type": "deb",
+    "libc": "musl",
+    "smoke_image": "docker.io/library/debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
+  },
+  {
+    "type": "rpm",
+    "libc": "musl",
+    "release": "1",
+    "smoke_image": "registry.fedoraproject.org/fedora:44@sha256:e0424fff30d20f5f27be631a340380aec495eee8779858b6c636f588ba642329"
+  },
+  {
+    "type": "deb",
+    "distro": "debian-12",
+    "libc": "glibc2.36",
+    "version_metadata": "deb12",
+    "depends": ["libc6 (>= 2.36)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/debian:12@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75"
+  },
+  {
+    "type": "deb",
+    "distro": "debian-13",
+    "libc": "glibc2.41",
+    "version_metadata": "deb13",
+    "depends": ["libc6 (>= 2.41)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/debian:13@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2"
+  },
+  {
+    "type": "deb",
+    "distro": "ubuntu-24.04",
+    "libc": "glibc2.39",
+    "version_metadata": "ubuntu24.04",
+    "depends": ["libc6 (>= 2.39)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"
+  },
+  {
+    "type": "deb",
+    "distro": "ubuntu-26.04",
+    "libc": "glibc2.43",
+    "version_metadata": "ubuntu26.04",
+    "depends": ["libc6 (>= 2.43)", "libgcc-s1"],
+    "smoke_image": "docker.io/library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
+  },
+  {
+    "type": "rpm",
+    "distro": "fedora-44",
+    "libc": "glibc2.43",
+    "release": "1.fc44",
+    "depends": ["glibc >= 2.43", "libgcc"],
+    "smoke_image": "registry.fedoraproject.org/fedora:44@sha256:e0424fff30d20f5f27be631a340380aec495eee8779858b6c636f588ba642329"
+  },
+  {
+    "type": "rpm",
+    "distro": "fedora-45",
+    "libc": "glibc2.44",
+    "release": "1.fc45",
+    "depends": ["glibc >= 2.44", "libgcc"],
+    "smoke_image": "registry.fedoraproject.org/fedora:45@sha256:b571f8318700a0331728b1fa24514db4dc9239f026ecf6408a89d29fdcf67bfa"
+  }
+]
