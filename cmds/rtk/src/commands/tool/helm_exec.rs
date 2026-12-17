@@ -118,7 +118,12 @@ pub fn helm_repo_update(repos: &[Repo]) -> Result<()> {
 }
 
 /// Run helm search repo for one chart with version constraint; returns one ChartSearchVersion (or placeholder).
-fn helm_search_one(chart: &str, version_regex: &str, repos: &[Repo]) -> Result<ChartSearchVersion> {
+fn helm_search_one(
+	chart: &str,
+	curr_version: &str,
+	version_regex: &str,
+	repos: &[Repo],
+) -> Result<ChartSearchVersion> {
 	let repo_file = write_repo_tmp_file(repos)?;
 	// Vertical tab delimits chart name in table; tanka uses \v chart \v
 	let regexp = format!("\u{0b}{}\u{0b}", chart);
@@ -146,12 +151,16 @@ fn helm_search_one(chart: &str, version_regex: &str, repos: &[Repo]) -> Result<C
 	if versions.len() == 1 {
 		Ok(versions.into_iter().next().unwrap())
 	} else {
-		Ok(ChartSearchVersion {
-			name: Some(chart.to_string()),
-			version: None,
-			app_version: None,
-			description: Some("search did not return 1 version".to_string()),
-		})
+		Ok(no_search_result(chart, curr_version))
+	}
+}
+
+fn no_search_result(chart: &str, curr_version: &str) -> ChartSearchVersion {
+	ChartSearchVersion {
+		name: Some(chart.to_string()),
+		version: Some(curr_version.to_string()),
+		app_version: None,
+		description: Some("search did not return 1 version".to_string()),
 	}
 }
 
@@ -161,8 +170,17 @@ pub fn helm_search_repo(
 	curr_version: &str,
 	repos: &[Repo],
 ) -> Result<Vec<ChartSearchVersion>> {
-	// Update repos first
-	helm_repo_update(repos)?;
+	let repo_name = crate::commands::tool::chartfile::parse_req_repo(chart);
+	let repos: Vec<_> = repos
+		.iter()
+		.filter(|repo| repo.name == repo_name && !repo.url.starts_with("oci://"))
+		.cloned()
+		.collect();
+	if repos.is_empty() {
+		// OCI registries have no index for Helm to search.
+		return Ok(vec![no_search_result(chart, curr_version); 3]);
+	}
+	helm_repo_update(&repos)?;
 
 	let search_versions = [
 		format!(">={}", curr_version), // latest
@@ -171,7 +189,7 @@ pub fn helm_search_repo(
 	];
 	let mut result = Vec::with_capacity(3);
 	for version_regex in &search_versions {
-		let v = helm_search_one(chart, version_regex, repos)?;
+		let v = helm_search_one(chart, curr_version, version_regex, &repos)?;
 		result.push(v);
 	}
 	Ok(result)
