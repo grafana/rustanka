@@ -13,7 +13,9 @@ path = "src/main.rs"
 
 [dependencies]
 rtk-yaml.workspace = true
+rtk-bundler = { path = "../../crates/rtk-bundler" }
 clap = { version = "4.5", features = ["derive"] }
+clap_mangen = "0.2"
 clap_complete = { workspace = true, features = ["unstable-dynamic"] }
 anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }

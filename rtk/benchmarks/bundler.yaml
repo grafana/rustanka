@@ -1,0 +1,28 @@
+name: "Bundler"
+id: "bundler"
+description: "Benchmark dependency verification and legacy import rewriting with offline fixtures."
+skip_tk: true
+fixture_generator: 'python3 "{repo_root}/rtk/benchmarks/lib/generate-bundler-fixtures.py" "{fixtures_dir}"'
+
+tests:
+  - name: "Locked Install (16 Packages)"
+    description: "Verify 16 pinned packages with eight 4 KiB files each."
+    cwd: "locked-16"
+    command: "bundler --quiet install"
+
+  - name: "Locked Install (128 Packages)"
+    description: "Verify 128 pinned packages with eight 4 KiB files each."
+    cwd: "locked-128"
+    command: "bundler --quiet install"
+
+  - name: "Rewrite (32 Files)"
+    description: "Rewrite legacy imports across 32 Jsonnet files."
+    cwd: "rewrite-32"
+    prepare: "cp ../rewrite-32-input/* lib/"
+    command: "bundler rewrite"
+
+  - name: "Rewrite (256 Files)"
+    description: "Rewrite legacy imports across 256 Jsonnet files."
+    cwd: "rewrite-256"
+    prepare: "cp ../rewrite-256-input/* lib/"
+    command: "bundler rewrite"
