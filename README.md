@@ -46,8 +46,8 @@ Download a binary or `.deb`/`.rpm` package from the [latest GitHub release](http
 (`amd64` for x86-64, `arm64` for AArch64):
 
 - **macOS:** `rustanka-darwin-<arch>`
-- **Linux (portable, static musl):** `rustanka-linux-musl-<arch>`
-- **Linux (glibc):** `rustanka-linux-glibc<version>-<arch>` (requires the matching or newer glibc; check with `ldd --version`)
+- **Linux (glibc):** `rustanka-linux-<arch>` (requires glibc 2.36 or newer; check with `ldd --version`)
+- **Linux (static musl):** `rustanka-linux-musl-<arch>` (statically linked, portable across Linux distributions)
 - **Linux packages:** `.deb` and `.rpm` packages install `rtk` and `rtk-jrsonnet` (portable musl builds and glibc builds for recent Debian, Ubuntu, and Fedora releases)
 
 For a standalone binary, install it as `rtk` in a directory on your `PATH`. For example,
@@ -55,7 +55,7 @@ on Linux x86-64 with `$HOME/.local/bin` on your `PATH`:
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-install -m 755 rustanka-linux-musl-amd64 "$HOME/.local/bin/rtk"
+install -m 755 rustanka-linux-amd64 "$HOME/.local/bin/rtk"
 rtk --version
 ```
 
