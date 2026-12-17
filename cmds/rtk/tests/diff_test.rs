@@ -332,7 +332,7 @@ mod tests {
 	diff_test!(crd_merge_keys);
 }
 
-/// Tests for CRD support with custom merge keys via OpenAPI schemas.
+/// Client-side diff for CRDs that advertise structured merge metadata.
 #[cfg(test)]
 mod crd_tests {
 	use std::collections::HashMap;
@@ -344,12 +344,10 @@ mod crd_tests {
 	};
 	use rtk_k8s_mock::{DiscoveryMode, HttpMockK8sServer, MockApiResource, MockDiscovery};
 
-	/// Test that CRD merge keys from OpenAPI schemas are respected during diff.
-	///
-	/// This test verifies that when a CRD has custom merge keys (x-kubernetes-list-map-keys)
-	/// in its OpenAPI schema, the diff engine correctly uses them for strategic merge.
+	/// CRD list-map keys describe server-side apply. A client-side JSON merge patch
+	/// replaces the list and preserves live fields outside it.
 	#[tokio::test]
-	async fn test_crd_merge_keys_from_openapi() {
+	async fn native_diff_rebuilds_the_crd_patch_after_strategic_merge_is_rejected() {
 		// Define a CRD OpenAPI schema with custom merge keys
 		let crd_schema = serde_json::json!({
 			"openapi": "3.0.0",
@@ -357,6 +355,9 @@ mod crd_tests {
 			"components": {
 				"schemas": {
 					"com.example.v1.DatabaseCluster": {
+						"x-kubernetes-group-version-kind": [
+							{"group": "example.com", "version": "v1", "kind": "DatabaseCluster"}
+						],
 						"properties": {
 							"spec": {
 								"$ref": "#/components/schemas/com.example.v1.DatabaseClusterSpec"
@@ -411,7 +412,9 @@ mod crd_tests {
 				"instances": [
 					{ "name": "primary", "replicas": 1, "storage": "10Gi" },
 					{ "name": "replica", "replicas": 2, "storage": "10Gi" }
-				]
+				],
+				"serverField": "keep me",
+				"flags": ["keep", "remove"]
 			}
 		})];
 
@@ -430,8 +433,7 @@ mod crd_tests {
 			.await
 			.expect("failed to create connection");
 
-		// Desired state: modify only the replica instance's replicas field
-		// The merge key "name" should preserve the primary instance unchanged
+		// Change the replica and leave the live-only field unspecified.
 		let manifests = vec![serde_json::json!({
 			"apiVersion": "example.com/v1",
 			"kind": "DatabaseCluster",
@@ -442,8 +444,9 @@ mod crd_tests {
 			"spec": {
 				"instances": [
 					{ "name": "primary", "replicas": 1, "storage": "10Gi" },
-					{ "name": "replica", "replicas": 3, "storage": "20Gi" }  // Changed: replicas 2->3, storage 10Gi->20Gi
-				]
+					{ "name": "replica", "replicas": 3, "storage": "20Gi" }
+				],
+				"flags": ["keep"]
 			}
 		})];
 
@@ -467,13 +470,37 @@ mod crd_tests {
 		let diff = &diffs[0];
 		let diff_str = diff.unified_diff(DiffStrategy::Native);
 
-		// Verify the exact diff output showing merge key-aware changes
-		// The diff shows only the replica instance's changed fields (replicas: 2->3, storage: 10Gi->20Gi)
-		// while the primary instance remains in context but unchanged
+		let patches: Vec<_> = server
+			.http_exchanges()
+			.into_iter()
+			.filter(|exchange| exchange.method == "PATCH")
+			.collect();
+		assert_eq!(patches.len(), 2);
+		assert_eq!(patches[0].response_status, 415);
+		assert_eq!(
+			patches[1].content_type.as_deref(),
+			Some("application/merge-patch+json")
+		);
+		let body: serde_json::Value = serde_json::from_str(&patches[1].request_body).unwrap();
+		assert_eq!(
+			body["spec"],
+			serde_json::json!({
+				"instances": manifests[0]["spec"]["instances"],
+				"flags": ["keep"]
+			})
+		);
+		assert!(diff.desired_yaml.contains("serverField: keep me"));
+
 		let expected = indoc! {"
 			--- a/example.com.v1.DatabaseCluster.default.my-db
 			+++ b/example.com.v1.DatabaseCluster.default.my-db
-			@@ -9,5 +9,5 @@
+			@@ -6,12 +6,11 @@
+			 spec:
+			   flags:
+			   - keep
+			-  - remove
+			   instances:
+			   - name: primary
 			     replicas: 1
 			     storage: 10Gi
 			   - name: replica
@@ -481,7 +508,119 @@ mod crd_tests {
 			-    storage: 10Gi
 			+    replicas: 3
 			+    storage: 20Gi
+			   serverField: keep me
 		"};
 		assert_eq!(diff_str, expected);
+	}
+}
+
+#[tokio::test]
+async fn native_diff_uses_the_live_openapi_schema_to_preserve_an_injected_container() {
+	use rtk::k8s::diff::{DiffEngine, DiffStatus};
+	use serde_json::json;
+
+	let desired = json!({
+		"apiVersion":"apps/v1", "kind":"Deployment",
+		"metadata":{"name":"sample", "namespace":"default"},
+		"spec":{"template":{"spec":{"containers":[{"name":"app", "image":"new"}]}}},
+	});
+	let mut original = desired.clone();
+	original["spec"]["template"]["spec"]["containers"][0]["image"] = json!("old");
+	let mut current = original.clone();
+	current["metadata"]["annotations"]["kubectl.kubernetes.io/last-applied-configuration"] =
+		json!(original.to_string());
+	current["spec"]["template"]["spec"]["containers"]
+		.as_array_mut()
+		.unwrap()
+		.push(json!({"name":"injected", "image":"sidecar"}));
+
+	let schema = json!({"components":{"schemas":{
+		"DeploymentFromServer":{
+			"x-kubernetes-group-version-kind":[{"group":"apps","version":"v1","kind":"Deployment"}],
+			"properties":{"spec":{"properties":{"template":{"properties":{"spec":{
+				"properties":{"containers":{
+					"x-kubernetes-patch-strategy":"merge",
+					"x-kubernetes-patch-merge-key":"name"
+				}}
+			}}}}}}
+		}
+	}}});
+	let server = HttpMockK8sServer::builder()
+		.resources(vec![current])
+		.openapi_schemas([("apis/apps/v1".into(), schema)].into())
+		.build()
+		.start()
+		.await;
+	let connection =
+		ClusterConnection::from_spec_with_kubeconfig(&mock_spec(), server.kubeconfig())
+			.await
+			.unwrap();
+	let engine = DiffEngine::new(
+		connection,
+		DiffStrategy::Native,
+		"default".into(),
+		std::slice::from_ref(&desired),
+		false,
+	)
+	.await
+	.unwrap();
+	let diff = engine.diff_manifest(&desired).await.unwrap();
+	assert_eq!(diff.status, DiffStatus::Modified);
+	let rendered: serde_json::Value = serde_saphyr::from_str(&diff.desired_yaml).unwrap();
+	assert_eq!(
+		rendered["spec"]["template"]["spec"]["containers"],
+		json!([
+			{"name":"app","image":"new"},
+			{"name":"injected","image":"sidecar"}
+		])
+	);
+	assert!(server.http_exchanges().iter().any(|request| request.path
+		== "/openapi/v3/apis/apps/v1"
+		&& request.response_status == 200));
+}
+
+#[tokio::test]
+async fn validate_checks_the_batch_before_diffing_with_the_resolved_namespace() {
+	use rtk::k8s::diff::DiffEngine;
+	use serde_json::json;
+
+	let manifests = ["first", "second"].map(|name| {
+		json!({
+			"apiVersion":"v1", "kind":"ConfigMap", "metadata":{"name":name},
+			"data":{"key":"desired"},
+		})
+	});
+	let server = HttpMockK8sServer::builder().build().start().await;
+	let connection =
+		ClusterConnection::from_spec_with_kubeconfig(&mock_spec(), server.kubeconfig())
+			.await
+			.unwrap();
+	let engine = DiffEngine::new(
+		connection,
+		DiffStrategy::Validate,
+		"default".into(),
+		&manifests,
+		false,
+	)
+	.await
+	.unwrap();
+	let diffs = engine
+		.diff_all(&manifests, false, None, false)
+		.await
+		.unwrap();
+	assert_eq!(diffs.len(), 2);
+	let writes: Vec<_> = server
+		.http_exchanges()
+		.into_iter()
+		.filter(|request| matches!(request.method.as_str(), "PATCH" | "POST"))
+		.collect();
+	let methods: Vec<_> = writes
+		.iter()
+		.map(|request| request.method.as_str())
+		.collect();
+	assert_eq!(methods, ["PATCH", "PATCH", "POST", "POST"]);
+	for request in writes {
+		let manifest: serde_json::Value = serde_json::from_str(&request.request_body).unwrap();
+		assert_eq!(manifest["metadata"]["namespace"], "default");
 	}
 }

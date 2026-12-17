@@ -28,6 +28,31 @@ Rustanka (`rtk`) is a drop-in replacement for [Tanka](https://github.com/grafana
 - **🎯 Confidence**: Stop guessing and use `rtk diff` to see what exactly will happen.
 - **🔭 Helm**: Vendor in, modify, and export [Helm charts reproducibly](https://tanka.dev/helm#helm-support).
 
+## Installation
+
+### Homebrew (macOS)
+
+Once the [Grafana tap formula](https://github.com/grafana/homebrew-grafana/pull/258)
+is published, install it with:
+
+```sh
+brew install grafana/grafana/rustanka
+rtk --version
+```
+
+### Prebuilt binaries (Linux and macOS)
+
+Download `rustanka-<os>-<arch>` from the [latest GitHub release](https://github.com/grafana/rustanka/releases/latest).
+Choose `linux` or `darwin` (macOS) and `amd64` (x86-64) or `arm64` (AArch64).
+Install the downloaded file as `rtk` in a directory on your `PATH`. For example,
+on Linux x86-64 with `$HOME/.local/bin` on your `PATH`:
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 rustanka-linux-amd64 "$HOME/.local/bin/rtk"
+rtk --version
+```
+
 ## Jsonnet tests
 
 Run assertion files and jsonnetunit suites with one command:
@@ -121,9 +146,35 @@ Status is relative to [Tanka](https://github.com/grafana/tanka) (`tk`). ✅ impl
 | Helm templating (`std.native('helmTemplate')`) | ✅ | ✅ | |
 | Helm chart vendoring (`tool charts`) | ✅ | ✅ | |
 | Kustomize (`std.native('kustomizeBuild')`) | ✅ | ✅ | |
-| `--jsonnet-implementation` (`go`, `binary:…`, `c++`, `reference`) | ✅ | ❌ | Always uses built-in jrsonnet. Tracking: [#23](https://github.com/grafana/rustanka/issues/23), [#33](https://github.com/grafana/rustanka/issues/33), [#34](https://github.com/grafana/rustanka/issues/34) |
-| `spec.exportJsonnetImplementation` | ✅ | ➖ | No-op: evaluation is always jrsonnet |
+| `--jsonnet-implementation` | ✅ | ✅ | Supports `binary:<path>`, `jrsonnet`, and `c++` (alias `reference`). `go` leaves the choice to project configuration. |
+| `spec.exportJsonnetImplementation` | ✅ | ✅ | Sets the interpreter for an environment. |
 | jsonnet-bundler (`jb`) | ➖ | ➖ | External tool. Planned as `rtk bundler`: [#27](https://github.com/grafana/rustanka/issues/27) |
+
+### External Jsonnet interpreters
+
+Use `rtk eval --jsonnet-implementation binary:jsonnet <path>` to find
+`jsonnet` on `PATH`, or pass a path to the executable after `binary:`.
+You can also set `spec.jsonnetImplementation` in `tkrc.yaml` for a
+project or `spec.exportJsonnetImplementation` for an environment. The CLI
+choice takes precedence over the project choice, which takes precedence over
+the environment choice. External interpreters use the Jsonnet CLI and return
+JSON. Tanka's native functions are unavailable in those subprocesses.
+
+Use the `type` and `flags` form to pass extra options to the selected executable.
+
+```yaml
+spec:
+  jsonnetImplementation:
+    type: binary:jsonnet
+    flags:
+      max-trace: "10"
+```
+
+A bare key such as `max-trace` becomes `--max-trace`. Keys that already start
+with a dash are passed as written. A nonempty string value becomes one argument
+after its flag. Use an empty string for a switch that takes no value. The
+executable uses its own stack limit unless `--max-stack` or `maxStackDepth`
+sets one.
 
 ### Rustanka-only / planned
 
