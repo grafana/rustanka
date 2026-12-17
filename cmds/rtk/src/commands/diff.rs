@@ -11,18 +11,19 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
+use rtk_environments::export::Targets;
 use serde::{Deserialize, Serialize};
 use tracing::instrument;
 
 use super::common::{
-	create_tokio_runtime, engine, evaluate_manifests, get_or_create_connection, setup_diff_engine,
-	DiffEngineConfig,
+	create_tokio_runtime, engine, environment_error, evaluate_manifests, get_or_create_connection,
+	setup_diff_engine, DiffEngineConfig,
 };
 use crate::{
 	k8s::diff::DiffStrategy,
 	k8s::{
 		client::ClusterConnection,
-		diff::{DiffEngine, DiffStatus, ResourceDiff},
+		diff::{DiffEngine, DiffStatus, PruneDetectionOptions, ResourceDiff},
 		output::DiffOutput,
 	},
 };
@@ -101,7 +102,7 @@ pub struct DiffArgs {
 	#[arg(short = 't', long)]
 	pub target: Vec<String>,
 
-	/// Include objects deleted from the configuration in the differences
+	/// Include orphaned objects in the differences, subject to --target
 	#[arg(short = 'p', long)]
 	pub with_prune: bool,
 
@@ -176,18 +177,19 @@ pub async fn diff_environment<W: Write>(
 	let manifests = evaluated.manifests;
 	tracing::debug!(manifest_count = manifests.len(), "found manifests to diff");
 
-	if manifests.is_empty() {
+	if manifests.is_empty() && !opts.with_prune {
 		tracing::warn!("no manifests found in environment");
 		return Ok(Vec::new());
 	}
 
 	let connection = get_or_create_connection(connection, evaluated.spec.as_ref()).await?;
 
-	diff_manifests(
+	diff_manifests_with_targets(
 		manifests,
 		connection,
 		evaluated.spec.as_ref(),
 		evaluated.environment_label.as_deref(),
+		Some(&evaluated.targets),
 		opts,
 		writer,
 	)
@@ -198,12 +200,39 @@ pub async fn diff_environment<W: Write>(
 ///
 /// Compares the provided manifests against the current state in the connected
 /// cluster, returning the differences for each resource.
+#[allow(dead_code, reason = "used by library callers")]
 #[instrument(skip_all, fields(manifest_count = manifests.len()))]
 pub async fn diff_manifests<W: Write>(
 	manifests: Vec<serde_json::Value>,
 	connection: ClusterConnection,
 	spec: Option<&rtk_spec::canonical::EnvironmentSpec>,
 	environment_label: Option<&str>,
+	opts: DiffOpts,
+	writer: W,
+) -> Result<Vec<ResourceDiff>> {
+	let targets = opts
+		.with_prune
+		.then(|| Targets::compile(&opts.target))
+		.transpose()
+		.map_err(environment_error)?;
+	diff_manifests_with_targets(
+		manifests,
+		connection,
+		spec,
+		environment_label,
+		targets.as_ref(),
+		opts,
+		writer,
+	)
+	.await
+}
+
+async fn diff_manifests_with_targets<W: Write>(
+	manifests: Vec<serde_json::Value>,
+	connection: ClusterConnection,
+	spec: Option<&rtk_spec::canonical::EnvironmentSpec>,
+	environment_label: Option<&str>,
+	targets: Option<&Targets>,
 	opts: DiffOpts,
 	mut writer: W,
 ) -> Result<Vec<ResourceDiff>> {
@@ -228,11 +257,15 @@ pub async fn diff_manifests<W: Write>(
 	// Compute diffs
 	tracing::debug!("computing differences");
 	let diffs = engine
-		.diff_all(
+		.diff_all_with_prune_options(
 			&manifests,
 			opts.with_prune,
 			environment_label,
 			inject_labels,
+			PruneDetectionOptions {
+				targets,
+				..Default::default()
+			},
 		)
 		.await
 		.context("computing diffs")?;
@@ -427,7 +460,7 @@ async fn check_environment_for_changes(
 	let evaluated = evaluate_manifests(&engine, Path::new(&path), name.as_deref(), target.as_ref())
 		.context("evaluating environment")?;
 	let manifests = evaluated.manifests;
-	if manifests.is_empty() {
+	if manifests.is_empty() && !with_prune {
 		return Ok(false);
 	}
 
@@ -470,11 +503,15 @@ async fn check_environment_for_changes(
 
 	// Compute diffs
 	let diffs = engine
-		.diff_all(
+		.diff_all_with_prune_options(
 			&manifests,
 			with_prune,
 			evaluated.environment_label.as_deref(),
 			inject_labels,
+			PruneDetectionOptions {
+				targets: Some(&evaluated.targets),
+				..Default::default()
+			},
 		)
 		.await?;
 

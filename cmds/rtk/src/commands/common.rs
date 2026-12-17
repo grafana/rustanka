@@ -9,7 +9,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use clap::{Args, ValueEnum};
-use rtk_environments::export::Error as EnvironmentError;
+use rtk_environments::export::{Error as EnvironmentError, Targets};
 use rtk_spec::canonical::{EnvironmentSpec, JsonentImplementationOrConfig, JsonnetImplementation};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -85,6 +85,7 @@ pub struct EvaluatedManifests {
 	pub spec: Option<EnvironmentSpec>,
 	pub environment_label: Option<String>,
 	pub manifests: Vec<serde_json::Value>,
+	pub targets: Targets,
 }
 
 /// Evaluate and fully process manifests before they cross into async Kubernetes
@@ -101,13 +102,15 @@ pub fn evaluate_manifests(
 	targets: &[String],
 ) -> Result<EvaluatedManifests> {
 	let environment = engine.load_single(path, name).map_err(environment_error)?;
+	let targets = Targets::compile(targets).map_err(environment_error)?;
 	let manifests = engine
-		.manifests(&environment, targets)
+		.manifests_with_targets(&environment, &targets)
 		.map_err(environment_error)?;
 	Ok(EvaluatedManifests {
 		spec: environment.spec().cloned(),
 		environment_label: environment.environment_label(),
 		manifests,
+		targets,
 	})
 }
 

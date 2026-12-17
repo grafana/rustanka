@@ -164,10 +164,6 @@ pub async fn prune_environment<W: Write>(
 	}
 
 	let manifests = evaluated.manifests;
-	// The same expressions that chose these manifests decide which of the
-	// cluster's resources count as orphans. `evaluate_manifests` has already
-	// applied them here; this is for the other side of the comparison.
-	let targets = Targets::compile(&opts.target)?;
 	tracing::debug!(manifest_count = manifests.len(), "found manifests");
 
 	let connection = get_or_create_connection(connection, spec).await?;
@@ -198,7 +194,7 @@ pub async fn prune_environment<W: Write>(
 			true,
 			PruneDetectionOptions {
 				namespace: opts.namespace.as_deref(),
-				targets: Some(&targets),
+				targets: Some(&evaluated.targets),
 			},
 		)
 		.await

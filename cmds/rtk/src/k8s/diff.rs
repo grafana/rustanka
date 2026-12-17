@@ -681,6 +681,7 @@ impl DiffEngine {
 	/// * `with_prune` - Whether to detect orphaned resources for pruning
 	/// * `env_label` - The environment label hash (from generate_environment_label)
 	/// * `inject_labels` - Whether spec.injectLabels is true (required for prune)
+	#[allow(dead_code, reason = "used by library callers")]
 	#[instrument(skip(self, manifests), fields(manifest_count = manifests.len()))]
 	pub async fn diff_all(
 		&self,

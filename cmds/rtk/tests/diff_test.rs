@@ -302,6 +302,52 @@ mod tests {
 		DiffOpts::builder().with_prune(true).build()
 	});
 
+	#[tokio::test(flavor = "multi_thread")]
+	async fn targeted_prune_preview_matches_only_selected_orphans() {
+		let test_dir = test_utils::diff_fixture_dir("resource_deleted");
+		let resources = test_utils::load_manifests_from_dir(&test_dir.join("cluster"));
+		let server = HttpMockK8sServer::builder()
+			.resources(resources)
+			.build()
+			.start()
+			.await;
+		let config_dir = tempfile::tempdir().unwrap();
+		let config = config_dir.path().join("kubeconfig");
+		std::fs::write(&config, rtk_yaml::to_string(&server.kubeconfig()).unwrap()).unwrap();
+		let expected_diff = std::fs::read(test_dir.join("expected.diff")).unwrap();
+
+		for (target, code, expected) in [
+			("ConfigMap/keep-this", 0, &[][..]),
+			("ConfigMap/delete-this", 16, expected_diff.as_slice()),
+		] {
+			for list_modified in [false, true] {
+				let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rtk"));
+				command
+					.args(["diff", "--with-prune", "--color", "never", "-t", target])
+					.arg(test_dir.join("environment"))
+					.env("KUBECONFIG", &config);
+				let (code, expected) = if list_modified {
+					command.arg("--list-modified-envs");
+					let listed: &[u8] = if code == 16 { b"prune-test\n" } else { b"" };
+					(0, listed)
+				} else {
+					(code, expected)
+				};
+				let output = command.output().unwrap();
+				assert_eq!(
+					output.status.code(),
+					Some(code),
+					"{target}, list_modified={list_modified}: {}",
+					String::from_utf8_lossy(&output.stderr)
+				);
+				assert_eq!(
+					output.stdout, expected,
+					"{target}, list_modified={list_modified}"
+				);
+			}
+		}
+	}
+
 	// Name filtering test
 	diff_test!(multi_inline_env, {
 		DiffOpts::builder().name("env-a".to_string()).build()
