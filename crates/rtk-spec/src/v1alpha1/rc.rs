@@ -33,6 +33,26 @@ pub struct RcSpec {
 	pub max_stack_depth: Option<usize>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub jsonnet_implementation: Option<JsonentImplementationOrConfig>,
+	/// rtk's own: tk reads nothing from a `tkrc.yaml`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub fmt: Option<FmtSpec>,
+}
+
+/// How `rtk fmt` formats the project's files.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FmtSpec {
+	/// Whose reading of the language to follow where go-jsonnet and jrsonnet
+	/// disagree. Unset, go-jsonnet's, as `tk fmt`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub quirks: Option<FmtQuirks>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum FmtQuirks {
+	Go,
+	Jrsonnet,
 }
 
 impl DeepMerge for RcSpec {
@@ -49,5 +69,10 @@ impl DeepMerge for RcSpec {
 
 		self.jsonnet_implementation
 			.merge_from(other.jsonnet_implementation);
+
+		if let Some(other) = other.fmt {
+			let fmt = self.fmt.get_or_insert_default();
+			fmt.quirks = other.quirks.or(fmt.quirks);
+		}
 	}
 }

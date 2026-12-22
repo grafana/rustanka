@@ -22,7 +22,9 @@ impl BinaryOperatorKind {
 impl UnaryOperatorKind {
 	pub fn binding_power(&self) -> ((), u8) {
 		match self {
-			Self::Minus | Self::Not | Self::BitNot | Self::Plus => ((), 20),
+			// Above `*`, `/` and `%`, so `-a * b` is `(-a) * b` as in every other
+			// implementation; below object application, so `-a {}` is `-(a {})`.
+			Self::Minus | Self::Not | Self::BitNot | Self::Plus => ((), 22),
 		}
 	}
 }

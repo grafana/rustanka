@@ -140,6 +140,17 @@ mod tests {
 		assert_eq!(rc.spec.max_stack_depth, None);
 	}
 
+	/// rtk's own setting, which tk never reads.
+	#[test]
+	fn fmt_quirks_are_read() {
+		let file = written("spec:\n  fmt:\n    quirks: jrsonnet\n");
+		let rc = Rc::load(file.path()).expect("fmt reads");
+		assert_eq!(
+			rc.spec.fmt.and_then(|fmt| fmt.quirks),
+			Some(FmtQuirks::Jrsonnet)
+		);
+	}
+
 	#[test]
 	fn several_documents_are_refused() {
 		let file = written("spec: {}\n---\nspec: {}\n");

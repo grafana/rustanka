@@ -112,7 +112,7 @@ fn run(cli: Cli) -> Result<i32> {
 		Commands::Status(args) => commands::status::run(args, stdout).map(|_| 0),
 		Commands::Export(args) => commands::export::run(args, stdout).map(|_| 0),
 		Commands::Test(args) => commands::test::run(args, stdout),
-		Commands::Fmt(args) => commands::fmt::run(args, stdout).map(|_| 0),
+		Commands::Fmt(args) => commands::fmt::run(args, stdout),
 		Commands::Lint(args) => commands::lint::run(args, stdout).map(|_| 0),
 		Commands::Eval(args) => commands::eval::run(
 			args.path.as_ref(),
