@@ -1,4 +1,5 @@
 pub mod apply;
+pub mod bundler;
 pub mod complete;
 pub mod delete;
 pub mod diff;
