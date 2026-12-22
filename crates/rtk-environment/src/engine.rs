@@ -1,9 +1,11 @@
 use std::fmt::Write;
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Engine {
 	pub(crate) jsonnet: rtk_jsonnet::Engine,
+	pub(crate) injected_labels: Arc<[(String, String)]>,
 }
 
 /// Exporting environments in parallel hands a clone of the engine to every
@@ -17,7 +19,16 @@ const _: () = {
 
 impl Engine {
 	pub fn new(engine: rtk_jsonnet::Engine) -> Engine {
-		Engine { jsonnet: engine }
+		Engine {
+			jsonnet: engine,
+			injected_labels: Arc::default(),
+		}
+	}
+
+	/// Set labels to apply to processed manifests, with later values taking precedence.
+	pub fn with_injected_labels(mut self, labels: Vec<(String, String)>) -> Self {
+		self.injected_labels = labels.into();
+		self
 	}
 
 	/// A snippet that imports an entrypoint as `main`, for `script` to work on.

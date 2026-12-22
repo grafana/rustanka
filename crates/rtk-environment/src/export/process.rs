@@ -108,6 +108,19 @@ impl Processing {
 		Self::strip_empty_metadata_maps(manifest);
 	}
 
+	pub(crate) fn inject_labels(manifest: &mut serde_json::Value, labels: &[(String, String)]) {
+		if labels.is_empty() {
+			return;
+		}
+		if let Some(existing) = Self::metadata_mut(manifest)
+			.and_then(|metadata| Self::string_map_mut(metadata, "labels"))
+		{
+			for (key, value) in labels {
+				existing.insert(key.clone(), serde_json::Value::String(value.clone()));
+			}
+		}
+	}
+
 	/// Give a namespaced resource the environment's namespace, unless it named
 	/// one itself.
 	///

@@ -33,6 +33,10 @@ pub struct ShowArgs {
 	#[arg(short = 't', long)]
 	pub target: Vec<String>,
 
+	/// Inject a label into all rendered resources. Can be repeated. Overrides existing values.
+	#[arg(long = "inject-label", value_name = "KEY=VALUE", value_parser = super::common::parse_inject_label)]
+	pub inject_labels: Vec<(String, String)>,
+
 	#[command(flatten)]
 	pub jsonnet: super::JsonnetArgs,
 }
@@ -40,6 +44,7 @@ pub struct ShowArgs {
 /// Options for the show operation.
 #[derive(Default)]
 pub struct ShowOpts {
+	pub inject_labels: Vec<(String, String)>,
 	/// Target filters.
 	pub target: Vec<String>,
 	/// Filter environments by name (exact match first, then substring).
@@ -71,6 +76,7 @@ to bypass this check."
 	let jsonnet = args.jsonnet.into_options();
 	let opts = ShowOpts {
 		target: args.target,
+		inject_labels: args.inject_labels,
 		name: args.name,
 	};
 	let output = show_environment(&args.path, jsonnet, opts)?;
@@ -82,7 +88,8 @@ to bypass this check."
 /// Show an environment and return the YAML output.
 #[instrument(skip_all, fields(path = %path.display()))]
 pub fn show_environment(path: &Path, jsonnet: JsonnetOptions, opts: ShowOpts) -> Result<String> {
-	let engine = Engine::new(rtk_jsonnet::Engine::new(jsonnet));
+	let engine =
+		Engine::new(rtk_jsonnet::Engine::new(jsonnet)).with_injected_labels(opts.inject_labels);
 	let environment = engine
 		.load_single(path, opts.name.as_deref())
 		.map_err(environment_error)?;

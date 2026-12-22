@@ -73,6 +73,10 @@ pub struct ExportArgs {
 	#[arg(short = 't', long)]
 	pub target: Vec<String>,
 
+	/// Inject a label into all rendered resources. Can be repeated. Overrides existing values.
+	#[arg(long = "inject-label", value_name = "KEY=VALUE", value_parser = super::common::parse_inject_label)]
+	pub inject_labels: Vec<(String, String)>,
+
 	#[command(flatten)]
 	pub jsonnet: super::JsonnetArgs,
 }
@@ -92,6 +96,7 @@ impl ExportArgs {
 			selector,
 			skip_manifest,
 			target,
+			inject_labels: _,
 			jsonnet,
 			cache_envs: _,
 			cache_path: _,
@@ -138,7 +143,7 @@ pub fn run<W: Write>(args: ExportArgs, writer: W) -> Result<()> {
 /// directory and has to say so, since `chdir` is process-wide and the tests run
 /// in parallel.
 pub fn run_in<W: Write>(
-	args: ExportArgs,
+	mut args: ExportArgs,
 	mut writer: W,
 	working_directory: Option<PathBuf>,
 ) -> Result<()> {
@@ -149,10 +154,11 @@ pub fn run_in<W: Write>(
 	}
 	.warn_if_set();
 
+	let inject_labels = std::mem::take(&mut args.inject_labels);
 	let (paths, mut options, jsonnet) = args.into_export_options()?;
 	options.working_directory = working_directory;
 
-	let engine = Engine::new(rtk_jsonnet::Engine::new(jsonnet));
+	let engine = Engine::new(rtk_jsonnet::Engine::new(jsonnet)).with_injected_labels(inject_labels);
 	let exported = engine
 		.export_bulk(paths, &options)
 		.map_err(|error| anyhow::anyhow!("{}", error.report()))?;
