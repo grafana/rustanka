@@ -1,0 +1,16 @@
+[package]
+name = "rtk-jsonnet-eager"
+description = "Eager, JSON-backed values for Jsonnet implementations that only hand back manifested output"
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+
+[dependencies]
+rtk-jsonnet-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

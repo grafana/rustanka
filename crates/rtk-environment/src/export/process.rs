@@ -797,7 +797,12 @@ impl crate::Engine {
 	/// as integers where they fit, as canonical JSON does, so that the YAML
 	/// formatting applied later is the same formatting tk gets from manifesting
 	/// through JSON text.
-	pub(crate) fn materialize(value: &EvaluationValue) -> Result<serde_json::Value, Error> {
+	pub(crate) fn materialize(value: EvaluationValue) -> Result<serde_json::Value, Error> {
+		if let EvaluationValue::Eager(value) = value {
+			let mut json = value.into_json();
+			Self::normalize_numbers(&mut json)?;
+			return Ok(json);
+		}
 		if value.is_null() {
 			return Ok(serde_json::Value::Null);
 		}
@@ -813,7 +818,7 @@ impl crate::Engine {
 		if let Some(array) = value.as_array() {
 			let mut values = Vec::new();
 			for value in array.into_values() {
-				values.push(Self::materialize(&value?)?);
+				values.push(Self::materialize(value?)?);
 			}
 			return Ok(serde_json::Value::Array(values));
 		}
@@ -826,7 +831,7 @@ impl crate::Engine {
 			let mut values = serde_json::Map::with_capacity(fields.len());
 			for field in fields {
 				let value = object.get_or_bail(&field, Hidden::Skip)?;
-				values.insert(field.to_string(), Self::materialize(&value)?);
+				values.insert(field.to_string(), Self::materialize(value)?);
 			}
 			return Ok(serde_json::Value::Object(values));
 		}
@@ -834,6 +839,28 @@ impl crate::Engine {
 		// Produce the evaluator's normal function diagnostic.
 		value.manifest()?;
 		unreachable!("every Jsonnet value kind handled")
+	}
+
+	fn normalize_numbers(value: &mut serde_json::Value) -> Result<(), Error> {
+		match value {
+			serde_json::Value::Number(number) => {
+				if let Some(float) = number.as_f64() {
+					*number = Self::materialize_number(float)?;
+				}
+			}
+			serde_json::Value::Array(array) => {
+				for child in array {
+					Self::normalize_numbers(child)?;
+				}
+			}
+			serde_json::Value::Object(object) => {
+				for child in object.values_mut() {
+					Self::normalize_numbers(child)?;
+				}
+			}
+			_ => {}
+		}
+		Ok(())
 	}
 
 	/// Spell a Jsonnet number the way canonical JSON does.
@@ -1354,6 +1381,29 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn materializing_binary_output_keeps_nested_allocations() {
+		let file = tempfile::NamedTempFile::new().unwrap();
+		std::fs::write(file.path(), r#"{"list":[{"text":"hello"}]}"#).unwrap();
+		let spec = serde_json::from_value(json!({"exportJsonnetImplementation":"binary:/bin/cat"}))
+			.unwrap();
+		let value = rtk_jsonnet::Engine::new(rtk_jsonnet::Options::default())
+			.create_evaluator_for(Some(&spec))
+			.evaluate_file(file.path())
+			.unwrap()
+			.into_value();
+		let rtk_jsonnet::EvaluationValue::Eager(eager) = &value else {
+			panic!("expected eager JSON")
+		};
+		let original = eager.json()["list"][0]["text"].as_str().unwrap().as_ptr();
+		let materialized = crate::Engine::materialize(value).unwrap();
+		assert_eq!(
+			materialized["list"][0]["text"].as_str().unwrap().as_ptr(),
+			original
+		);
+	}
+
 	#[test]
 	fn processing_leaves_the_manifest_the_environment_evaluated() {
 		// Injection happens after the environment has been evaluated and
@@ -1372,7 +1422,7 @@ mod tests {
 			.expect("valid Jsonnet")
 			.into_value();
 		let manifest = processed(
-			crate::Engine::materialize(&value).expect("materializable"),
+			crate::Engine::materialize(value).expect("materializable"),
 			&environment(|_| {}),
 		);
 

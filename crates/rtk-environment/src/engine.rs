@@ -2,6 +2,9 @@ use std::fmt::Write;
 use std::path::Path;
 use std::sync::Arc;
 
+use rtk_jsonnet::jpath::JPath;
+use rtk_spec::canonical::Environment;
+
 #[derive(Clone, Debug)]
 pub struct Engine {
 	pub(crate) jsonnet: rtk_jsonnet::Engine,
@@ -31,18 +34,52 @@ impl Engine {
 		self
 	}
 
+	/// Evaluate `script` over the entrypoint `jpath` names, imported as `main`.
+	///
+	/// go-jsonnet is told the snippet is the environment's base directory, the
+	/// absolute directory holding the entrypoint, because that is what Tanka
+	/// tells it: `DetectLoader` builds its `JsonnetGoImplementation` with the
+	/// `base` `jpath.Dirs` finds, and goimpl evaluates every snippet as
+	/// `EvaluateAnonymousSnippet(vm.path, …)`. Discovery, loading and `eval` all
+	/// go through `DetectLoader`, so the name is the same for each. The other
+	/// implementations name the snippet as they always have.
+	pub(crate) fn evaluate_entrypoint(
+		&self,
+		evaluator: rtk_jsonnet::Evaluator,
+		jpath: &JPath,
+		script: &str,
+	) -> Result<rtk_jsonnet::Evaluation, crate::Error> {
+		let snippet = self.entrypoint_snippet(&jpath.entrypoint, script)?;
+		Ok(evaluator.evaluate_named_snippet(&jpath.base_directory, snippet)?)
+	}
+
 	/// A snippet that imports an entrypoint as `main`, for `script` to work on.
 	///
-	/// An entrypoint taking top level arguments imports as a function rather than
-	/// as what it builds, so it has to be called. The arguments reach it through a
-	/// wrapping function for the evaluator to apply them to, and every parameter
-	/// is given a default because the evaluator passes only the arguments it was
-	/// actually given.
-	pub(crate) fn entrypoint_snippet(&self, entrypoint: &Path, script: &str) -> String {
-		let entrypoint = import_literal(entrypoint);
+	/// An entrypoint that is a function is called, whether or not any top level
+	/// argument was given, and one that is not is left alone — Tanka's
+	/// `evalJsonnet` asks `std.isFunction` of the import before building its
+	/// wrapper, and calls a function with `()` when it has nothing to pass.
+	/// Asking inside the snippet answers the same question without evaluating
+	/// the entrypoint twice.
+	///
+	/// Top level arguments reach the entrypoint through a wrapping function for
+	/// the evaluator to apply them to, and are forwarded **by name**, as
+	/// `buildEvalScript` forwards them (`replicas=replicas`): passed by position,
+	/// an argument for a later parameter would land in an earlier one. Every
+	/// parameter is given a default because the evaluator passes only the
+	/// arguments it was actually given. An entrypoint that is not a function
+	/// ignores them, as Jsonnet ignores arguments to a program that takes none.
+	pub(crate) fn entrypoint_snippet(
+		&self,
+		entrypoint: &Path,
+		script: &str,
+	) -> Result<String, crate::UnrepresentableEntrypoint> {
+		let entrypoint = import_literal(entrypoint)?;
 		let options = self.jsonnet.options();
 		if !options.has_top_level_args() {
-			return format!("local main = import {entrypoint}; {script}");
+			return Ok(format!(
+				"local main = (local entrypoint = import {entrypoint}; if std.isFunction(entrypoint) then entrypoint() else entrypoint); {script}"
+			));
 		}
 
 		let count = options.top_level_arguments.len() + options.top_level_code.len();
@@ -60,15 +97,59 @@ impl Engine {
 				parameters.push_str(", ");
 			}
 
-			arguments.push_str(name);
+			let _ = write!(&mut arguments, "{name}={name}");
 			let _ = write!(&mut parameters, "{name} = null");
 		}
 
-		format!(
-			"function({parameters})
-				local main = (import {entrypoint})({arguments});
-				{script}"
-		)
+		Ok(format!(
+			"function({parameters}) local main = (local entrypoint = import {entrypoint}; if std.isFunction(entrypoint) then entrypoint({arguments}) else entrypoint); {script}"
+		))
+	}
+}
+
+/// External variable Tanka exposes an environment's own spec through.
+const ENVIRONMENT_EXT_CODE: &str = "tanka.dev/environment";
+
+/// What an inline environment gets instead of its own spec.
+///
+/// An inline environment is declared by the Jsonnet being evaluated, so its spec
+/// is not known until after evaluation and cannot be handed to it. Tanka binds
+/// the external variable to an `error` anyway (`InlineLoader.Eval`), which costs
+/// nothing until something reads it and then says why it is empty rather than
+/// leaving Jsonnet to report an undefined external variable.
+const INLINE_ENVIRONMENT_EXT_CODE: &str = r#"error "Using tk.env and std.extVar('tanka.dev/environment') is only supported for static environments. Directly access this data using standard Jsonnet instead.""#;
+
+/// What an environment reads about itself through `tanka.dev/environment`, and
+/// through go-jsonnet's `(import 'tk').env`, which is the same variable.
+///
+/// Every evaluation of an environment binds it — discovery, loading and `eval`
+/// alike — because tk's loaders all evaluate through their `Eval`, which binds
+/// it every time. It is bound after the user's own bindings, as tk's
+/// `opts.ExtCode.Set` replaces whatever the command line put there, so
+/// `--ext-code tanka.dev/environment=…` cannot stand in for it.
+pub(crate) enum OwnSpec<'a> {
+	/// A static environment, whose `spec.json` is known before evaluating it.
+	Static(&'a Environment<'static>),
+	/// An inline environment, which cannot be handed what it is about to declare.
+	Inline,
+}
+
+impl OwnSpec<'_> {
+	/// Bind the variable. Call this after the user's bindings are applied.
+	pub(crate) fn bind<E>(&self, evaluator: &mut rtk_jsonnet::Evaluator) -> Result<(), E>
+	where
+		E: From<serde_json::Error> + From<rtk_jsonnet::Error>,
+	{
+		match self {
+			OwnSpec::Static(environment) => {
+				let spec = serde_json::to_string(environment)?;
+				evaluator.with_external_code(ENVIRONMENT_EXT_CODE, &spec)?;
+			}
+			OwnSpec::Inline => {
+				evaluator.with_external_code(ENVIRONMENT_EXT_CODE, INLINE_ENVIRONMENT_EXT_CODE)?;
+			}
+		}
+		Ok(())
 	}
 }
 
@@ -84,9 +165,17 @@ impl Engine {
 /// Windows path is a valid Jsonnet string rather than a pile of escapes. The
 /// literal itself is escaped, which Tanka does not bother with; a path
 /// containing a quote is unusual but should not produce unparseable Jsonnet.
-fn import_literal(entrypoint: &Path) -> String {
-	let entrypoint = entrypoint.to_string_lossy().replace('\\', "/");
-	serde_json::to_string(&entrypoint).unwrap_or_else(|_| format!("\"{entrypoint}\""))
+///
+/// A path that is not valid UTF-8 is refused rather than converted lossily,
+/// which would import whichever sibling is named with U+FFFD instead.
+fn import_literal(entrypoint: &Path) -> Result<String, crate::UnrepresentableEntrypoint> {
+	let Some(utf8) = entrypoint.to_str() else {
+		return Err(crate::UnrepresentableEntrypoint {
+			path: entrypoint.to_path_buf(),
+		});
+	};
+	let entrypoint = utf8.replace('\\', "/");
+	Ok(serde_json::to_string(&entrypoint).unwrap_or_else(|_| format!("\"{entrypoint}\"")))
 }
 
 #[cfg(test)]
@@ -106,28 +195,32 @@ mod tests {
 	/// environment below it.
 	#[test]
 	fn imports_the_entrypoint_by_its_absolute_path() {
-		let snippet = engine().entrypoint_snippet(
-			Path::new("/projects/demo/environments/foo/main.jsonnet"),
-			"main",
-		);
+		let snippet = engine()
+			.entrypoint_snippet(
+				Path::new("/projects/demo/environments/foo/main.jsonnet"),
+				"main",
+			)
+			.unwrap();
 
 		assert_eq!(
 			snippet,
-			r#"local main = import "/projects/demo/environments/foo/main.jsonnet"; main"#
+			r#"local main = (local entrypoint = import "/projects/demo/environments/foo/main.jsonnet"; if std.isFunction(entrypoint) then entrypoint() else entrypoint); main"#
 		);
 	}
 
 	#[test]
 	fn normalizes_separators_and_escapes_the_literal() {
-		let snippet =
-			engine().entrypoint_snippet(Path::new(r"C:\projects\demo\main.jsonnet"), "main");
+		let snippet = engine()
+			.entrypoint_snippet(Path::new(r"C:\projects\demo\main.jsonnet"), "main")
+			.unwrap();
 		assert!(
 			snippet.contains(r#"import "C:/projects/demo/main.jsonnet""#),
 			"{snippet}"
 		);
 
-		let snippet =
-			engine().entrypoint_snippet(Path::new(r#"/a "quoted" dir/main.jsonnet"#), "main");
+		let snippet = engine()
+			.entrypoint_snippet(Path::new(r#"/a "quoted" dir/main.jsonnet"#), "main")
+			.unwrap();
 		assert!(
 			snippet.contains(r#"import "/a \"quoted\" dir/main.jsonnet""#),
 			"{snippet}"
@@ -142,11 +235,13 @@ mod tests {
 			.insert("name".into(), "value".into());
 		let engine = Engine::new(rtk_jsonnet::Engine::new(options));
 
-		let snippet = engine.entrypoint_snippet(Path::new("/demo/main.jsonnet"), "main");
+		let snippet = engine
+			.entrypoint_snippet(Path::new("/demo/main.jsonnet"), "main")
+			.unwrap();
 
 		assert!(snippet.contains("function(name = null)"), "{snippet}");
 		assert!(
-			snippet.contains(r#"(import "/demo/main.jsonnet")(name)"#),
+			snippet.contains("then entrypoint(name=name) else entrypoint"),
 			"{snippet}"
 		);
 	}

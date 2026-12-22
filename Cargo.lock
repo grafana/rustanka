@@ -4767,6 +4767,8 @@ dependencies = [
  "regex",
  "rtk-jsonnet-binary",
  "rtk-jsonnet-core",
+ "rtk-jsonnet-eager",
+ "rtk-jsonnet-go",
  "rtk-jsonnet-helm",
  "rtk-jsonnet-jrsonnet",
  "rtk-jsonnet-kustomize",
@@ -4789,6 +4791,7 @@ dependencies = [
 name = "rtk-jsonnet-binary"
 version = "0.5.0-pre99"
 dependencies = [
+ "rtk-jsonnet-eager",
  "serde_json",
  "thiserror 2.0.18",
  "tracing",
@@ -4800,6 +4803,31 @@ version = "0.5.0-pre99"
 dependencies = [
  "rtk-spec",
  "serde",
+]
+
+[[package]]
+name = "rtk-jsonnet-eager"
+version = "0.5.0-pre99"
+dependencies = [
+ "rtk-jsonnet-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rtk-jsonnet-go"
+version = "0.5.0-pre99"
+dependencies = [
+ "libc",
+ "libloading",
+ "object 0.39.1",
+ "rtk-jsonnet-core",
+ "rtk-jsonnet-eager",
+ "rtk-spec",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -4866,6 +4894,7 @@ version = "0.5.0-pre99"
 dependencies = [
  "libloading",
  "rtk-jsonnet-core",
+ "rtk-jsonnet-eager",
  "rtk-spec",
  "serde",
  "serde_json",

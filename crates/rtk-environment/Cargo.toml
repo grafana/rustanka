@@ -40,6 +40,8 @@ tokio.workspace = true
 [features]
 # Exposes the filename machinery for the benchmarks to measure.
 benchmarking = []
+# Embeds go-jsonnet, for environments evaluated with `go`. Needs a Go toolchain.
+go-jsonnet = ["rtk-jsonnet/go-jsonnet"]
 
 [[bench]]
 name = "specialize_template"

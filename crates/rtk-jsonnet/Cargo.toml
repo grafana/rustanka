@@ -12,6 +12,8 @@ rayon.workspace = true
 regex.workspace = true
 rtk-jsonnet-binary.workspace = true
 rtk-jsonnet-core.workspace = true
+rtk-jsonnet-eager.workspace = true
+rtk-jsonnet-go.workspace = true
 rtk-jsonnet-helm.workspace = true
 rtk-jsonnet-jrsonnet.workspace = true
 rtk-jsonnet-reference.workspace = true
@@ -22,14 +24,19 @@ rtk-masterminds.workspace = true
 rtk-spec.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 url.workspace = true
 walkdir.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true
+
+[features]
+# Embeds go-jsonnet through CGo, for `--jsonnet-implementation go`. Needs a Go
+# toolchain to build; without it, asking for go-jsonnet is an error saying so.
+go-jsonnet = ["rtk-jsonnet-go/go-jsonnet"]
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@ use rustc_hash::{FxBuildHasher, FxHashSet};
 use tracing::Level;
 use walkdir::WalkDir;
 
+use crate::engine::OwnSpec;
 use crate::{Engine, Error};
 
 /// Files that indicate a Tanka environment.
@@ -381,7 +382,6 @@ impl Engine {
 		// The project's own configuration applies here too, or discovery would
 		// evaluate an entrypoint differently than exporting it does.
 		let options = self.jsonnet.options().for_project(&jpath)?;
-		let snippet = self.entrypoint_snippet(&jpath.entrypoint, METADATA_EVAL_SCRIPT);
 
 		// Inline environments are named by the Jsonnet that declares them, but
 		// their namespace still comes from where the entrypoint lives.
@@ -393,8 +393,11 @@ impl Engine {
 		// discovers the same way, and applies what it finds only when exporting.
 		let mut evaluator = self.jsonnet.create_evaluator();
 		options.apply(&mut evaluator)?;
-		evaluator.with_import_paths(jpath.import_paths)?;
-		let evaluation = evaluator.evaluate_snippet(snippet)?;
+		evaluator.with_import_paths(jpath.import_paths.clone())?;
+		// Bound here exactly as when loading, as tk's `Peek` and `List` reach
+		// the same `InlineLoader.Eval` its `Load` does.
+		OwnSpec::Inline.bind::<Error>(&mut evaluator)?;
+		let evaluation = self.evaluate_entrypoint(evaluator, &jpath, METADATA_EVAL_SCRIPT)?;
 
 		// Collected in one go, rather than yielded from an iterator that borrows the
 		// evaluation: evaluated values are `Rc`-based, so holding one would pin
