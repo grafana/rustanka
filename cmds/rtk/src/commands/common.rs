@@ -126,6 +126,41 @@ pub(crate) fn environment_error(error: EnvironmentError) -> anyhow::Error {
 	anyhow::anyhow!(error.report())
 }
 
+pub(crate) fn parse_inject_label(input: &str) -> Result<(String, String), String> {
+	use std::sync::LazyLock;
+
+	static LABEL_NAME: LazyLock<regex::Regex> = LazyLock::new(|| {
+		regex::Regex::new(r"\A[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\z").unwrap()
+	});
+	static DNS_SUBDOMAIN: LazyLock<regex::Regex> = LazyLock::new(|| {
+		regex::Regex::new(
+			r"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\z",
+		)
+		.unwrap()
+	});
+
+	let (key, value) = input
+		.split_once('=')
+		.ok_or_else(|| format!("argument has wrong format: `{input}`. Expected `key=value`"))?;
+	let name = if let Some((prefix, name)) = key.split_once('/') {
+		if prefix.len() > 253 || !DNS_SUBDOMAIN.is_match(prefix) {
+			return Err(format!(
+				"invalid label key in `{input}`: expected a DNS subdomain prefix"
+			));
+		}
+		name
+	} else {
+		key
+	};
+	if name.len() > 63 || !LABEL_NAME.is_match(name) {
+		return Err(format!("invalid label key in `{input}`"));
+	}
+	if !value.is_empty() && (value.len() > 63 || !LABEL_NAME.is_match(value)) {
+		return Err(format!("invalid label value in `{input}`"));
+	}
+	Ok((key.to_owned(), value.to_owned()))
+}
+
 /// Common Jsonnet evaluator arguments shared across commands.
 #[derive(Args)]
 pub struct JsonnetArgs {

@@ -132,3 +132,92 @@ mod error_tests {
 		);
 	}
 }
+
+#[test]
+fn inject_label_overrides_rendered_labels_in_show_and_export() {
+	use std::{fs, process::Command};
+
+	let temp = tempfile::tempdir().unwrap();
+	let project = temp.path();
+	fs::write(project.join("jsonnetfile.json"), "{}").unwrap();
+	fs::write(
+		project.join("spec.json"),
+		r#"{
+			"apiVersion": "tanka.dev/v1alpha1",
+			"kind": "Environment",
+			"metadata": { "name": "example" },
+			"spec": { "resourceDefaults": { "labels": { "example.com/empty": "default" } } }
+		}"#,
+	)
+	.unwrap();
+	fs::write(
+		project.join("main.jsonnet"),
+		r#"{
+		apiVersion: 'v1',
+		kind: 'ConfigMap',
+		metadata: { name: 'example', labels: { team: 'original', keep: 'existing' } },
+	}"#,
+	)
+	.unwrap();
+
+	let run = |args: &[&str]| {
+		Command::new(env!("CARGO_BIN_EXE_rtk"))
+			.current_dir(project)
+			.args(args)
+			.args([
+				"--inject-label",
+				"team=first",
+				"--inject-label",
+				"example.com/empty=",
+				"--inject-label",
+				"team=last",
+			])
+			.output()
+			.unwrap()
+	};
+	let shown = run(&["show", ".", "--dangerous-allow-redirect"]);
+	assert!(
+		shown.status.success(),
+		"{}",
+		String::from_utf8_lossy(&shown.stderr)
+	);
+	let exported = run(&["export", "out", "."]);
+	assert!(
+		exported.status.success(),
+		"{}",
+		String::from_utf8_lossy(&exported.stderr)
+	);
+	let exported = fs::read(project.join("out/v1.ConfigMap-example.yaml")).unwrap();
+	assert_eq!(shown.stdout, exported);
+
+	let manifest: serde_json::Value = serde_saphyr::from_slice(&shown.stdout).unwrap();
+	assert_eq!(
+		manifest["metadata"]["labels"],
+		serde_json::json!({
+			"team": "last",
+			"keep": "existing",
+			"example.com/empty": "",
+		})
+	);
+
+	for label in [
+		"a=b=c",
+		"noequals",
+		"=value",
+		"bad key=v",
+		"k=bad value!",
+		"Upper.example/key=v",
+		&format!("k={}", "a".repeat(64)),
+	] {
+		let output = Command::new(env!("CARGO_BIN_EXE_rtk"))
+			.current_dir(project)
+			.args(["show", ".", "--inject-label", label])
+			.output()
+			.unwrap();
+		assert!(!output.status.success(), "{label}");
+		assert!(
+			String::from_utf8_lossy(&output.stderr).contains("--inject-label"),
+			"{label}"
+		);
+	}
+}

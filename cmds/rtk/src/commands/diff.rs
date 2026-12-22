@@ -91,6 +91,10 @@ pub struct DiffArgs {
 	#[arg(long)]
 	pub name: Option<String>,
 
+	/// Inject a label into all rendered resources. Can be repeated. Overrides existing values.
+	#[arg(long = "inject-label", value_name = "KEY=VALUE", value_parser = super::common::parse_inject_label)]
+	pub inject_labels: Vec<(String, String)>,
+
 	#[command(flatten)]
 	pub jsonnet: super::JsonnetArgs,
 
@@ -141,6 +145,8 @@ pub fn run<W: Write>(args: DiffArgs, writer: W) -> Result<bool> {
 /// Options for running a diff operation.
 #[derive(Default, bon::Builder)]
 pub struct DiffOpts {
+	#[builder(default)]
+	pub inject_labels: Vec<(String, String)>,
 	/// Diff strategy to use.
 	pub strategy: Option<DiffStrategy>,
 	/// Whether to include pruned resources.
@@ -169,10 +175,10 @@ pub async fn diff_environment<W: Write>(
 	path: &Path,
 	connection: Option<ClusterConnection>,
 	jsonnet: rtk_jsonnet::Options,
-	opts: DiffOpts,
+	mut opts: DiffOpts,
 	writer: W,
 ) -> Result<Vec<ResourceDiff>> {
-	let engine = engine(jsonnet);
+	let engine = engine(jsonnet).with_injected_labels(std::mem::take(&mut opts.inject_labels));
 	let evaluated = evaluate_manifests(&engine, path, opts.name.as_deref(), &opts.target)?;
 	let manifests = evaluated.manifests;
 	tracing::debug!(manifest_count = manifests.len(), "found manifests to diff");
@@ -310,6 +316,7 @@ async fn run_async<W: Write>(args: DiffArgs, mut writer: W) -> Result<DiffResult
 		color: args.color,
 		summarize: args.summarize,
 		target: args.target,
+		inject_labels: args.inject_labels,
 		name: args.name,
 	};
 
@@ -337,7 +344,7 @@ impl DiffArgs {
 		// Discover all environments in the path
 		tracing::debug!(path = %self.path.display(), "discovering environments");
 		let jsonnet = self.jsonnet.options();
-		let engine = rtk_environments::Engine::new(rtk_jsonnet::Engine::new(jsonnet.clone()));
+		let engine = engine(jsonnet).with_injected_labels(self.inject_labels.clone());
 		let envs: Vec<rtk_environments::Discovered> = engine
 			.discover_all(vec![self.path.clone()])
 			.map_err(|error| anyhow::anyhow!("discovering environments: {error}"))?;
@@ -543,6 +550,7 @@ mod tests {
 			},
 			summarize: false,
 			target: vec![],
+			inject_labels: vec![],
 			with_prune: false,
 			list_modified_envs: false,
 		};

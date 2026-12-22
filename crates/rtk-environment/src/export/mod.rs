@@ -169,6 +169,7 @@ impl LoadedEnvironment {
 	fn processed_manifests(
 		&self,
 		targets: &process::Targets,
+		injected_labels: &[(String, String)],
 	) -> Result<Vec<serde_json::Value>, Error> {
 		// tk checks this in `LoadManifests`, which is what export, show, diff,
 		// apply and prune all go through and what `eval` and `env list` do not —
@@ -190,6 +191,7 @@ impl LoadedEnvironment {
 		let processing = process::Processing::new(self.inner(), self.environment().is_some());
 		for manifest in &mut manifests {
 			processing.apply(manifest);
+			process::Processing::inject_labels(manifest, injected_labels);
 		}
 
 		Ok(manifests)
@@ -695,8 +697,8 @@ impl Export {
 	}
 
 	/// Work out what an environment exports, without serializing any of it yet.
-	fn plan(&self, environment: &LoadedEnvironment) -> Result<Plan, Error> {
-		let manifests = environment.processed_manifests(&self.targets)?;
+	fn plan(&self, engine: &Engine, environment: &LoadedEnvironment) -> Result<Plan, Error> {
+		let manifests = environment.processed_manifests(&self.targets, &engine.injected_labels)?;
 
 		Ok(Plan {
 			template: (!manifests.is_empty())
@@ -767,7 +769,7 @@ impl Engine {
 		environment: &LoadedEnvironment,
 		targets: &process::Targets,
 	) -> Result<Vec<serde_json::Value>, Error> {
-		let manifests = environment.processed_manifests(targets)?;
+		let manifests = environment.processed_manifests(targets, &self.injected_labels)?;
 
 		// tk's `Load` refuses these once the manifests are processed: an
 		// Environment is not a Kubernetes resource and cannot be applied, so
@@ -810,7 +812,7 @@ impl Engine {
 		let mut timing = options.timing.then(TimingData::default);
 
 		let planned = Instant::now();
-		let plan = export.plan(environment)?;
+		let plan = export.plan(self, environment)?;
 		let mut serializing = planned.elapsed();
 		let mut writing = Duration::ZERO;
 		let mut directories = Directories::default();
@@ -1182,7 +1184,7 @@ impl Export {
 		}
 
 		let planned = Instant::now();
-		let plan = self.plan(&environment)?;
+		let plan = self.plan(engine, &environment)?;
 		let mut serializing = planned.elapsed();
 		let mut writing = Duration::ZERO;
 

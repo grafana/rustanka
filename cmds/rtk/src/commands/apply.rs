@@ -104,6 +104,10 @@ pub struct ApplyArgs {
 	#[arg(long, default_value = "true")]
 	pub validate: bool,
 
+	/// Inject a label into all rendered resources. Can be repeated. Overrides existing values.
+	#[arg(long = "inject-label", value_name = "KEY=VALUE", value_parser = super::common::parse_inject_label)]
+	pub inject_labels: Vec<(String, String)>,
+
 	#[command(flatten)]
 	pub jsonnet: super::JsonnetArgs,
 }
@@ -119,6 +123,7 @@ pub fn run<W: Write>(args: ApplyArgs, writer: W) -> Result<()> {
 /// Options for running an apply operation.
 #[derive(Default)]
 pub struct ApplyOpts {
+	pub inject_labels: Vec<(String, String)>,
 	/// Diff strategy to use.
 	pub diff_strategy: Option<DiffStrategy>,
 	/// Whether `--diff-strategy none` asked for the diff not to be shown.
@@ -229,7 +234,7 @@ pub async fn apply_environment<W: Write>(
 	opts: ApplyOpts,
 	mut writer: W,
 ) -> Result<Vec<ResourceDiff>> {
-	let engine = engine(jsonnet);
+	let engine = engine(jsonnet).with_injected_labels(opts.inject_labels);
 	let evaluated = evaluate_manifests(&engine, path, opts.name.as_deref(), &opts.target)?;
 	let manifests = evaluated.manifests;
 	tracing::debug!(manifest_count = manifests.len(), "found manifests to apply");
@@ -393,6 +398,7 @@ async fn run_async<W: Write>(args: ApplyArgs, writer: W) -> Result<()> {
 		force: args.force,
 		color: args.color,
 		target: args.target,
+		inject_labels: args.inject_labels,
 		name: args.name,
 	};
 
