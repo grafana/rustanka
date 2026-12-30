@@ -161,7 +161,7 @@ jobs:
           persist-credentials: false
 
       - name: Download Linux binaries
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           pattern: binaries-linux-*-${{ matrix.arch.name }}
           merge-multiple: true
@@ -234,7 +234,7 @@ jobs:
       # linked against glibc 2.36 run there and also on older glibc hosts
       # (e.g. Ubuntu 24.04, glibc 2.39) that extract them from the image.
       - name: Download glibc 2.36 binaries
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           name: binaries-linux-glibc2.36-${{ matrix.arch.name }}
           path: binaries
@@ -309,28 +309,28 @@ jobs:
       contents: write
     steps:
       - name: Download macOS binaries
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: release
           pattern: binaries-darwin-*
           merge-multiple: true
 
       - name: Download Linux musl binaries
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: release
           pattern: binaries-linux-musl-*
           merge-multiple: true
 
       - name: Download Linux glibc binaries
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: release-glibc
           pattern: binaries-linux-glibc2.36-*
           merge-multiple: true
 
       - name: Download Linux packages
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4
+        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
           path: release
           pattern: packages-*
